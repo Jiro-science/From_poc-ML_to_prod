@@ -1,0 +1,37 @@
+# Continuous integration: on every push to main and every pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    name: Tests (API, interface, versions in production)
+    runs-on: ubuntu-latest
+    env:
+      MODEL_REPO: Jiro-science/stackoverflow-tagger  # the served versions, public on the Hugging Face Hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/*.txt
+      - name: Install the dependencies of the two services (as deployed, no PyTorch)
+        run: pip install -r requirements/api.txt -r requirements/ui.txt "pytest>=8"
+      - name: Download the served model versions
+        run: python -c "import sys; sys.path.insert(0, 'src'); import models; models.download_models()"
+      - name: Run the tests
+        run: pytest -q --tb=short
+
+  docker:
+    name: Build the Docker images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: API image (models not downloaded here, the tests job checks them)
+        run: docker build -f docker/api.Dockerfile --build-arg MODEL_REPO= -t stackoverflow-tagger-api .
+      - name: Interface image
+        run: docker build -f docker/ui.Dockerfile -t stackoverflow-tagger-ui .
