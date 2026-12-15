@@ -1,0 +1,24 @@
+# Render Blueprint: the two services on the free plan (Render dashboard: New > Blueprint > this repository).
+services:
+  - type: web
+    name: stackoverflow-tagger-api
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./docker/api.Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+
+  - type: web
+    name: stackoverflow-tagger-ui
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./docker/ui.Dockerfile
+    dockerContext: .
+    envVars:
+      - key: API_URL  # the API's public address (free services cannot talk over Render's private network)
+        fromService:
+          type: web
+          name: stackoverflow-tagger-api
+          envVarKey: RENDER_EXTERNAL_URL

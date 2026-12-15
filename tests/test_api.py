@@ -1,20 +1,49 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from api import create_app
-from models import MODELS_DIR, TfidfTagModel, load_models
+from models import MODELS_DIR, ModelRegistry, OnnxTagModel, TfidfTagModel, next_version_dir
 
-@pytest.fixture(scope="module")
-def client(tiny_model):
-    with TestClient(create_app({"tfidf": tiny_model})) as c:
+ROOT = Path(__file__).resolve().parents[1]
+
+@pytest.fixture
+def client(registry):
+    with TestClient(create_app(registry)) as c:
         yield c
 
 
-def test_health_lists_loaded_models(client):
+def test_health_lists_versions_and_production(client):
     r = client.get("/health")
     assert r.status_code == 200
-    assert list(r.json()["models"]) == ["tfidf"]
+    tfidf = r.json()["models"]["tfidf"]
+    assert tfidf["production"] == "v1"  # best on validation, although v2 is newer
+    assert list(tfidf["versions"]) == ["v1", "v2"]
+    assert tfidf["versions"]["v1"]["loaded"] and not tfidf["versions"]["v2"]["loaded"]  # v2: loaded on demand
+    assert tfidf["versions"]["v2"]["description"] == "newer, worse"
+
+
+def test_production_version_answers_by_default(client):
+    assert client.post("/predict", json={"title": "sql join"}).json()["version"] == "v1"
+
+
+def test_an_older_version_can_be_asked_without_changing_production(client):
+    r = client.post("/predict", json={"title": "sql join"}, params={"version": "v2"})
+    assert r.status_code == 200 and r.json()["version"] == "v2"
+    health = client.get("/health").json()["models"]["tfidf"]
+    assert health["production"] == "v1" and health["versions"]["v2"]["loaded"]
+    batch = client.post("/predict/batch", params={"version": "v2"}, files={"file": ("q.txt", "sql join\n")})
+    assert batch.json()["version"] == "v2"
+
+
+def test_unknown_or_invalid_version(client):
+    r = client.post("/predict", json={"title": "sql"}, params={"version": "v9"})
+    assert r.status_code == 400 and "does not exist" in r.json()["detail"]
+    assert client.post("/predict", json={"title": "sql"}, params={"version": "latest"}).status_code == 422
 
 
 def test_predict_single_question(client):
@@ -42,7 +71,7 @@ def test_predict_rejects_invalid_title(client, payload):
 def test_predict_unknown_or_unloaded_model(client):
     assert client.post("/predict", json={"title": "sql"}, params={"model": "gpt"}).status_code == 422
     r = client.post("/predict", json={"title": "sql"}, params={"model": "transformer"})
-    assert r.status_code == 400 and "not loaded" in r.json()["detail"]
+    assert r.status_code == 400 and "does not exist" in r.json()["detail"]
 
 
 def test_batch_csv(client):
@@ -74,8 +103,8 @@ def test_batch_rejects_bad_files(client, name, content, expected):
     assert expected in r.json()["detail"]
 
 
-def test_no_model_loaded_returns_503():
-    with TestClient(create_app({})) as c:
+def test_no_model_returns_503(tmp_path):
+    with TestClient(create_app(ModelRegistry(tmp_path))) as c:
         assert c.post("/predict", json={"title": "sql"}).status_code == 503
 
 
@@ -84,11 +113,59 @@ def test_tfidf_save_and_load_round_trip(tiny_model, tmp_path):
     reloaded = TfidfTagModel.load(tmp_path / "tfidf")
     titles = ["python file", "sql join"]
     assert reloaded.tags == tiny_model.tags and reloaded.threshold == tiny_model.threshold
+    assert reloaded.description == tiny_model.description and reloaded.metrics == tiny_model.metrics
     np.testing.assert_allclose(reloaded.scores(titles), tiny_model.scores(titles))
 
 
-@pytest.mark.skipif(not (MODELS_DIR / "tfidf" / "meta.json").exists(), reason="run src/train.py first")
-def test_saved_models_load_and_predict():
-    for name, model in load_models().items():
-        result = model.predict(["How to merge two dictionaries in Python?"], k=5)[0]
-        assert len(result["top_k"]) == 5 and result["tags"], name
+def test_new_versions_never_overwrite(registry_dir):
+    assert next_version_dir("tfidf", registry_dir).name == "v3"
+    assert next_version_dir("transformer", registry_dir).name == "v1"
+
+
+def test_production_ties_go_to_the_newest_version(tmp_path, tiny_model):
+    for v in ("v1", "v2"):
+        tiny_model.save(tmp_path / "tfidf" / v)
+    assert ModelRegistry(tmp_path).production == {"tfidf": "v2"}
+
+
+def test_at_most_max_extra_older_versions_stay_in_memory(tmp_path, tiny_model):
+    """Online the API has 512 MB: loading another old version unloads the previous one, never production."""
+    from conftest import make_tiny_model
+
+    for v, val in [("v1", 0.9), ("v2", 0.5), ("v3", 0.4)]:
+        make_tiny_model(val).save(tmp_path / "tfidf" / v)
+    registry = ModelRegistry(tmp_path, max_extra=1)
+    registry.load_production()
+    registry.get("tfidf", "v2")
+    registry.get("tfidf", "v3")
+    loaded = {v for v, info in registry.describe()["tfidf"]["versions"].items() if info["loaded"]}
+    assert loaded == {"v1", "v3"}
+
+
+SAVED = any(MODELS_DIR.glob("*/v*/meta.json"))
+
+
+@pytest.mark.skipif(not SAVED, reason="run src/train.py (and src/compress.py) first")
+def test_saved_versions_load_and_predict():
+    registry = ModelRegistry()
+    for name, versions in registry.versions.items():
+        for version in versions:
+            result = registry.get(name, version).predict(["How to merge two dictionaries in Python?"], k=5)[0]
+            assert len(result["top_k"]) == 5 and result["tags"], (name, version)
+
+
+def test_api_does_not_need_pytorch():
+    """The deployed API image has no PyTorch (512 MB of RAM): api.py and models.py must not import it."""
+    code = ("import sys, api, models; models.ModelRegistry().load_production(); "
+            "assert not {'torch', 'transformers'} & set(sys.modules), 'PyTorch was imported'")
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT / "src", capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-500:]
+
+
+@pytest.mark.skipif(not (MODELS_DIR / "transformer").is_dir(), reason="run src/compress.py first")
+def test_transformer_in_production_is_compressed_and_meets_the_criterion():
+    registry = ModelRegistry()
+    production = registry.get("transformer")
+    assert isinstance(production, OnnxTagModel)
+    assert production.metrics["test_precision@1"] >= 0.70  # success criterion fixed in the POC
+    assert production.predict(["How to merge two dictionaries in Python?"])[0]["tags"][0] == "python"

@@ -1,6 +1,9 @@
 """REST API: suggest StackOverflow tags for one question title, or for a file of titles.
 
     uvicorn api:app --app-dir src --reload      # then open http://127.0.0.1:8000/docs
+
+Every model has versions (models/<name>/v<N>/): by default the production version answers (the best one on
+the validation set); `?version=v1` asks an older one, for comparison, without changing production.
 """
 from __future__ import annotations
 
@@ -12,10 +15,11 @@ import pandas as pd
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
-from models import TagModel, load_models
+from models import ModelRegistry, TagModel
 
 MAX_BATCH = 5000
 ModelName = Literal["transformer", "tfidf"]
+VersionParam = Query(None, pattern=r"^v\d+$", description="Version, e.g. v1 (default: the production version)")
 
 
 class Question(BaseModel):
@@ -35,10 +39,12 @@ class Prediction(BaseModel):
 
 class SinglePrediction(Prediction):
     model: str
+    version: str
 
 
 class BatchPrediction(BaseModel):
     model: str
+    version: str
     count: int
     predictions: list[Prediction]
 
@@ -70,49 +76,54 @@ def read_titles(filename: str, content: bytes) -> list[str]:
     return titles
 
 
-def create_app(models: dict[str, TagModel] | None = None) -> FastAPI:
-    """`models` is injected by the tests; by default the saved models are loaded from models/ at startup."""
+def create_app(registry: ModelRegistry | None = None) -> FastAPI:
+    """`registry` is injected by the tests; by default the versions saved in models/ are used."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.models = models if models is not None else load_models()
-        for model in app.state.models.values():  # warm-up: the first PyTorch call is slow (~30 s on CPU)
-            model.predict(["warm-up"], k=1)
+        app.state.registry = registry if registry is not None else ModelRegistry()
+        app.state.registry.load_production()
+        for name in app.state.registry.production:  # warm-up: the first call of a model is slow
+            app.state.registry.get(name).predict(["warm-up"], k=1)
         yield
 
     app = FastAPI(title="StackOverflow tag suggester", version="1.0", lifespan=lifespan,
                   description="Suggests tags for a StackOverflow question from its title.")
 
-    def get_model(name: str | None) -> TagModel:
-        available = app.state.models
-        if not available:
-            raise HTTPException(503, "No model loaded: run `python src/train.py` first")
+    def get_model(name: str | None, version: str | None) -> tuple[TagModel, str]:
+        models = app.state.registry
+        if not models.versions:
+            raise HTTPException(503, "No model available: run `python src/train.py` first")
         if name is None:  # default: the transformer if it is there
-            name = "transformer" if "transformer" in available else next(iter(available))
-        if name not in available:
-            raise HTTPException(400, f"Model '{name}' is not loaded (available: {sorted(available)})")
-        return available[name]
+            name = "transformer" if "transformer" in models.versions else next(iter(models.versions))
+        try:
+            version = models.resolve(name, version)
+        except KeyError as e:
+            raise HTTPException(400, e.args[0])
+        return models.get(name, version), version
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "models": {n: {"threshold": m.threshold, "metrics": m.metrics}
-                                           for n, m in app.state.models.items()}}
+        """Status and every model: production version, all versions with their metrics."""
+        return {"status": "ok", "models": app.state.registry.describe()}
 
     @app.post("/predict", response_model=SinglePrediction)
-    def predict(question: Question, model: ModelName | None = None, k: int = Query(3, ge=1, le=20)):
+    def predict(question: Question, model: ModelName | None = None, version: str | None = VersionParam,
+                k: int = Query(3, ge=1, le=20)):
         """Tags for a single question title."""
-        tag_model = get_model(model)
+        tag_model, version = get_model(model, version)
         result = tag_model.predict([question.title], k=k)[0]
-        return {"title": question.title, "model": tag_model.name, **result}
+        return {"title": question.title, "model": tag_model.name, "version": version, **result}
 
     @app.post("/predict/batch", response_model=BatchPrediction)
     async def predict_batch(file: UploadFile = File(..., description=".csv with a 'title' column, or .txt"),
-                            model: ModelName | None = None, k: int = Query(3, ge=1, le=20)):
+                            model: ModelName | None = None, version: str | None = VersionParam,
+                            k: int = Query(3, ge=1, le=20)):
         """Tags for every title of an uploaded file."""
-        tag_model = get_model(model)
+        tag_model, version = get_model(model, version)
         titles = read_titles(file.filename, await file.read())
         results = tag_model.predict(titles, k=k)
-        return {"model": tag_model.name, "count": len(titles),
+        return {"model": tag_model.name, "version": version, "count": len(titles),
                 "predictions": [{"title": t, **r} for t, r in zip(titles, results)]}
 
     return app

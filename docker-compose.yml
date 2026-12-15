@@ -1,0 +1,16 @@
+# The two services together, locally, with the limits of Render's free plan (512 MB, 0.1 CPU):
+#   docker compose up --build        then http://localhost:8501 (interface) and http://localhost:8000/docs (API)
+services:
+  api:
+    build: {context: ., dockerfile: docker/api.Dockerfile}
+    ports: ["8000:8000"]
+    mem_limit: 512m
+    cpus: 0.1
+  ui:
+    build: {context: ., dockerfile: docker/ui.Dockerfile}
+    ports: ["8501:8501"]
+    environment:
+      API_URL: http://api:8000
+    mem_limit: 512m
+    cpus: 0.1
+    depends_on: [api]

@@ -1,0 +1,5 @@
+# Interface service (deployed): Streamlit, it only calls the API.
+streamlit==1.68.0
+httpx==0.29.0
+pandas==3.1.2
+altair==6.4.0

@@ -1,15 +1,18 @@
-"""Train the tag models and save them to models/ (what the API serves).
+"""Train the tag models. Every run creates a new version, nothing is overwritten.
 
-    python src/train.py                   # both models
-    python src/train.py --model tfidf     # only TF-IDF (a few seconds)
-    python src/train.py --model transformer --epochs 8
+    python src/train.py --model tfidf                         # new version models/tfidf/v<N> (a few seconds)
+    python src/train.py --model tfidf --tfidf-features word   # lighter variant (words only)
+    python src/train.py --model transformer --epochs 8        # PyTorch checkpoint in models/checkpoints/transformer
+    python src/compress.py                                    # ...then a servable version models/transformer/v<N>
 
-Same data, split and threshold tuning as the POC notebook; the test set only measures the saved model.
+Same data, split and threshold tuning as the POC notebook. Each version stores its validation precision@1
+(used to choose the production version) and its test metrics (only reported).
 """
 import argparse
 from pathlib import Path
 
-from models import MODELS_DIR, TRANSFORMER_NAME, train_tfidf, train_transformer
+from models import MODELS_DIR, next_version_dir, train_tfidf
+from transformer import TRANSFORMER_NAME, train_transformer
 from tagging import evaluate, load_posts, split
 
 DATA_PATH = Path(__file__).resolve().parents[1] / "data" / "stackoverflow_posts.csv"
@@ -23,6 +26,7 @@ def main():
     parser.add_argument("--out", type=Path, default=MODELS_DIR)
     parser.add_argument("--transformer-name", default=TRANSFORMER_NAME)
     parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--tfidf-features", choices=["word+char", "word"], default="word+char")
     args = parser.parse_args()
 
     titles, Y, tags = load_posts(args.data, N_TAGS)
@@ -31,18 +35,21 @@ def main():
 
     trained = []
     if args.model in ("tfidf", "all"):
-        trained.append((train_tfidf(X_train, Y_train, X_val, Y_val, tags), args.out / "tfidf"))
+        model = train_tfidf(X_train, Y_train, X_val, Y_val, tags, char_ngrams=args.tfidf_features == "word+char")
+        trained.append((model, next_version_dir("tfidf", args.out)))
     if args.model in ("transformer", "all"):
-        directory = args.out / "transformer"
+        directory = args.out / "checkpoints" / "transformer"  # the best epoch, saved after each improvement
         model = train_transformer(X_train, Y_train, X_val, Y_val, tags, checkpoint_dir=directory,
                                   model_name=args.transformer_name, epochs=args.epochs)
         trained.append((model, directory))
 
     for model, directory in trained:
+        val = evaluate(Y_val, model.scores(X_val), model.threshold)
         test = evaluate(Y_test, model.scores(X_test), model.threshold)
-        model.metrics.update({f"test_{k}": round(float(v), 4) for k, v in test.items()})
+        model.metrics.update({"val_precision@1": round(float(val["precision@1"]), 4),
+                              **{f"test_{k}": round(float(v), 4) for k, v in test.items()}})
         model.save(directory)
-        print(f"{model.name}: test {model.metrics} -> {directory}")
+        print(f"{model.name}: {model.metrics} -> {directory}")
 
 
 if __name__ == "__main__":

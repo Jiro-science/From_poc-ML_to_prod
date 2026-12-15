@@ -1,0 +1,99 @@
+"""Compress the fine-tuned transformer for deployment: a new servable version models/transformer/v<N>.
+
+    python src/compress.py                     # from models/checkpoints/transformer, int8 except 12 layers
+    python src/compress.py --quantize all      # everything in int8 (smaller, but below the success criterion)
+
+Production constraint: the free hosting has 512 MB of RAM, the PyTorch model alone needs ~860 MB.
+So the model is exported to ONNX (run by onnxruntime, no PyTorch) and its weights are quantized to int8,
+except (by default) the second linear layer of each feed-forward block: quantizing those too costs ~3 points of
+precision@1 (68 % on test, below the 70 % criterion). Variants were compared on validation only.
+The threshold is re-tuned on validation; the test set only measures the result, next to the original.
+"""
+import argparse
+import tempfile
+from pathlib import Path
+
+import onnx
+import torch
+from onnxruntime.quantization import QuantType, quantize_dynamic
+from tokenizers import Tokenizer
+
+from models import CHECKPOINTS_DIR, MODELS_DIR, OnnxTagModel, next_version_dir
+from tagging import evaluate, load_posts, split, tune_threshold
+from train import DATA_PATH, N_TAGS
+from transformer import TransformerTagModel
+
+
+def export_onnx(model: TransformerTagModel, path: Path) -> None:
+    """The PyTorch model as an ONNX graph (float32), batch size and sequence length left free."""
+    sample = model.tokenizer(["How to merge two dictionaries in Python?"], return_tensors="pt")
+    dynamic = {"input_ids": {0: "batch", 1: "sequence"}, "attention_mask": {0: "batch", 1: "sequence"},
+               "logits": {0: "batch"}}
+    torch.onnx.export(model.model.cpu().eval(), (sample["input_ids"], sample["attention_mask"]), str(path),
+                      input_names=["input_ids", "attention_mask"], output_names=["logits"],
+                      dynamic_axes=dynamic, opset_version=17, dynamo=False)
+
+
+def sensitive_layers(path: Path, n_layers: int) -> list[str]:
+    """The second linear layer of each feed-forward block: large activations, too much rounding error in int8."""
+    names = [node.name for node in onnx.load(str(path)).graph.node
+             if node.op_type == "MatMul" and "output/dense" in node.name and "attention" not in node.name]
+    if len(names) != n_layers:
+        raise RuntimeError(f"Expected {n_layers} feed-forward output layers in the ONNX graph, found {len(names)}")
+    return names
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", type=Path, default=CHECKPOINTS_DIR / "transformer")
+    parser.add_argument("--quantize", choices=["partial", "all"], default="partial")
+    parser.add_argument("--models-dir", type=Path, default=MODELS_DIR)
+    parser.add_argument("--data", type=Path, default=DATA_PATH)
+    args = parser.parse_args()
+
+    titles, Y, tags = load_posts(args.data, N_TAGS)
+    _, (X_val, Y_val), (X_test, Y_test) = split(titles, Y)
+    X_val, X_test = [str(t) for t in X_val], [str(t) for t in X_test]
+
+    original = TransformerTagModel.load(args.source, device="cpu")
+    out = next_version_dir("transformer", args.models_dir)
+    out.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        full = Path(tmp) / "model.onnx"
+        export_onnx(original, full)
+        quantized = Path(tmp) / "model.int8.onnx"
+        if args.quantize == "partial":
+            excluded = sensitive_layers(full, original.model.config.num_hidden_layers)
+            quantize_dynamic(full, quantized, weight_type=QuantType.QInt8,
+                             op_types_to_quantize=["MatMul"], nodes_to_exclude=excluded)
+        else:
+            quantize_dynamic(full, quantized, weight_type=QuantType.QInt8)
+        # Weights in a separate file (model.onnx.data): onnxruntime then loads them without an extra copy,
+        # which halves the RAM peak at startup (~420 -> ~240 MB). Same weights, same predictions.
+        onnx.save_model(onnx.load(str(quantized)), str(out / "model.onnx"), save_as_external_data=True,
+                        all_tensors_to_one_file=True, location="model.onnx.data", size_threshold=1024)
+
+    # Tokenizer without transformers: padding and truncation are saved inside tokenizer.json
+    tokenizer = Tokenizer.from_file(str(args.source / "tokenizer.json"))
+    tokenizer.enable_truncation(TransformerTagModel.MAX_LENGTH)
+    tokenizer.enable_padding(pad_id=original.tokenizer.pad_token_id, pad_token=original.tokenizer.pad_token)
+    tokenizer.save(str(out / "tokenizer.json"))
+
+    how = ("int8 sauf les 12 couches sensibles" if args.quantize == "partial" else "tout en int8")
+    compressed = OnnxTagModel(*OnnxTagModel.open_files(out), original.tags, threshold=0.5,
+                              description=f"MPNet fine-tuné, compressé ONNX ({how}), sans PyTorch")
+    val_scores = compressed.scores(X_val)
+    compressed.threshold = round(float(tune_threshold(Y_val, val_scores)), 4)
+    val = evaluate(Y_val, val_scores, compressed.threshold)
+    test = evaluate(Y_test, compressed.scores(X_test), compressed.threshold)
+    compressed.metrics = {"val_precision@1": round(float(val["precision@1"]), 4),
+                          **{f"test_{k}": round(float(v), 4) for k, v in test.items()}}
+    compressed._write_meta(out)
+
+    size = lambda p: p.stat().st_size / 2**20
+    print(f"original  : {size(args.source / 'model.safetensors'):.0f} MB | test {original.metrics}")
+    print(f"compressed: {size(out / 'model.onnx.data'):.0f} MB | test {compressed.metrics} -> {out}")
+
+
+if __name__ == "__main__":
+    main()

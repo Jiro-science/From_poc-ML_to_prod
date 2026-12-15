@@ -3,6 +3,7 @@
 models
 data
 tests
+notebooks
 leçon
 *.jpeg
 *.ipynb

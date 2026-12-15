@@ -14,7 +14,8 @@ import pandas as pd
 import streamlit as st
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000").rstrip("/")
-TIMEOUT = 120  # a large file on CPU takes a while
+# a large file is slow on a small CPU (free hosting: ~0.6 s per title with the transformer)
+TIMEOUT = float(os.environ.get("API_TIMEOUT", "600"))
 MODEL_LABELS = {"transformer": "Transformer (MPNet fine-tuné)", "tfidf": "TF-IDF + régression logistique"}
 MODEL_SHORT = {"transformer": "Transformer", "tfidf": "TF-IDF"}
 EXAMPLES = [
@@ -106,8 +107,9 @@ def score_chart(top_k: list[dict], threshold: float) -> alt.LayerChart:
 def show_prediction(result: dict, threshold: float) -> None:
     st.markdown("**Tags suggérés**")
     st.markdown(chips(result["tags"]), unsafe_allow_html=True)
-    st.markdown(f'<span class="muted">Scores des {len(result["top_k"])} meilleurs tags — '
-                f'au-dessus du seuil ({threshold:.0%}) le tag est suggéré.</span>', unsafe_allow_html=True)
+    st.markdown(f'<span class="muted">Version {html.escape(result["version"])} · scores des {len(result["top_k"])} '
+                f'meilleurs tags — au-dessus du seuil ({threshold:.0%}) le tag est suggéré.</span>',
+                unsafe_allow_html=True)
     st.altair_chart(score_chart(result["top_k"], threshold), width="stretch")
 
 
@@ -130,19 +132,39 @@ with st.sidebar:
     except RuntimeError as e:
         st.error(str(e))
         st.stop()
-    models = health["models"]
+    models = health["models"]  # name -> {"production": version, "versions": {version: {metrics, threshold, ...}}}
     if not models:
         st.error("L'API ne sert aucun modèle : lancez `python src/train.py`.")
         st.stop()
     st.markdown('<span class="status">API connectée</span>', unsafe_allow_html=True)
     options = sorted(models, key=lambda m: m != "transformer")  # same default as the API
     model = st.radio("Modèle", options, format_func=lambda m: MODEL_LABELS.get(m, m))
+
+    production = models[model]["production"]
+    versions = list(models[model]["versions"])[::-1]  # newest first
+
+    def version_label(v: str) -> str:
+        p1 = models[model]["versions"][v]["metrics"].get("test_precision@1")
+        score = "" if p1 is None else f" · {p1:.0%}"
+        return f"{v} — production{score}" if v == production else f"{v}{score}"
+
+    version = st.selectbox("Version", versions, index=versions.index(production), format_func=version_label,
+                           key=f"version_{model}", help="La production est la meilleure version sur la validation. "
+                                                        "Les autres restent disponibles pour comparer.")
+    if version != production:
+        st.info(f"Version de test : la production reste **{production}**.", icon="🧪")
     k = st.slider("Nombre de tags affichés", 1, 10, 5)
-    metrics = models[model].get("metrics", {})
+    metrics = models[model]["versions"][version]["metrics"]
     if "test_precision@1" in metrics:
-        st.metric("Tag n°1 correct (jeu de test)", f"{metrics['test_precision@1']:.0%}",
+        st.metric(f"Tag n°1 correct (test, {version})", f"{metrics['test_precision@1']:.0%}",
                   help="precision@1 : part des questions du jeu de test dont le tag classé n°1 est un vrai tag.")
     st.caption(f"API : {API_URL}")
+
+
+def chosen_version(name: str) -> str:
+    """The version picked in the sidebar for the selected model, production for the other one."""
+    return version if name == model else models[name]["production"]
+
 
 single, batch, about = st.tabs(["✏️ Une question", "📄 Un fichier de questions", "ℹ️ Les modèles"])
 
@@ -167,22 +189,25 @@ with single:
             for col, name in zip(columns, shown):
                 with col:
                     if compare:
-                        st.markdown(f"#### {MODEL_SHORT.get(name, name)}")
+                        st.markdown(f"#### {MODEL_SHORT.get(name, name)} · {chosen_version(name)}")
                     try:
-                        result = call("POST", "/predict", json={"title": title}, params={"model": name, "k": k})
+                        result = call("POST", "/predict", json={"title": title},
+                                      params={"model": name, "version": chosen_version(name), "k": k})
                     except RuntimeError as e:
                         st.error(str(e))
                     else:
-                        show_prediction(result, models[name]["threshold"])
+                        show_prediction(result, models[name]["versions"][result["version"]]["threshold"])
 
 # --- A file of questions
 with batch:
     st.markdown("Déposez un fichier **.csv** avec une colonne `title`, ou un **.txt** avec un titre par ligne.")
+    st.caption("Gros fichier : TF-IDF est bien plus rapide que le transformer (en ligne, 300 titres en ~1 s "
+               "contre ~3 min). Choisissez le modèle dans la barre latérale.")
     uploaded = st.file_uploader("Fichier", type=["csv", "txt"], label_visibility="collapsed")
     if uploaded is not None and st.button("Analyser le fichier", type="primary", width="stretch"):
         try:
             with st.spinner("Prédiction en cours…"):
-                result = call("POST", "/predict/batch", params={"model": model, "k": k},
+                result = call("POST", "/predict/batch", params={"model": model, "version": version, "k": k},
                               files={"file": (uploaded.name, uploaded.getvalue())})
         except RuntimeError as e:
             st.error(str(e))
@@ -195,7 +220,7 @@ with batch:
                 "confiance": [p["top_k"][0]["score"] for p in predictions],
             })
             c1, c2, c3 = st.columns(3)
-            c1.metric("Questions analysées", result["count"])
+            c1.metric(f"Questions analysées ({MODEL_SHORT.get(model, model)} {result['version']})", result["count"])
             c2.metric("Tags différents proposés", rows["tag n°1"].nunique())
             c3.metric("Confiance moyenne (tag n°1)", f"{rows['confiance'].mean():.0%}")
 
@@ -219,20 +244,41 @@ with batch:
 
 # --- About the models
 with about:
-    descriptions = {"transformer": "MPNet pré-entraîné, ré-entraîné sur nos titres.",
-                    "tfidf": "Mots-clés pondérés + une régression par tag."}
-    p1s = {n: m["metrics"].get("test_precision@1") for n, m in models.items()}
+    summaries = {"transformer": "MPNet pré-entraîné, ré-entraîné sur nos titres, compressé pour la production.",
+                 "tfidf": "Mots-clés pondérés + une régression par tag."}
+    prod = {n: models[n]["versions"][models[n]["production"]] for n in options}
+    p1s = {n: prod[n]["metrics"].get("test_precision@1") for n in options}
     best = max(p1s, key=lambda n: p1s[n] or 0)
     cards = []
     for name in options:
-        p1, f1 = p1s[name], models[name]["metrics"].get("test_micro_f1")
+        p1, f1 = p1s[name], prod[name]["metrics"].get("test_micro_f1")
         badge = '<span class="badge">objectif atteint</span>' if p1 and p1 >= 0.70 else ""
         cards.append(
             f'<div class="card{" best" if name == best else ""}">'
             f'<h3>{html.escape(MODEL_LABELS.get(name, name))}{badge}</h3>'
-            f'<p class="what">{descriptions.get(name, "")}</p>'
+            f'<p class="what">{summaries.get(name, "")}</p>'
             f'<div class="big">{"—" if p1 is None else f"{p1:.0%}"}</div><div class="label">tag n°1 correct (test)</div>'
             + (f'<div class="label" style="margin-top:.5rem">micro-F1 : {f1:.2f}</div>' if f1 is not None else "")
+            + f'<div class="label">en production : {html.escape(models[name]["production"])}</div>'
             + "</div>")
     st.markdown('<div class="cards">' + "".join(cards) + "</div>", unsafe_allow_html=True)
     st.caption("Objectif : tag n°1 correct pour ≥ 70 % des questions de test · 3 847 questions, 50 tags.")
+
+    st.markdown("#### Versions")
+    history = pd.DataFrame([
+        {"modèle": MODEL_SHORT.get(name, name), "version": v,
+         "statut": "✅ production" if v == models[name]["production"] else "",
+         "description": meta.get("description", ""), "créée le": meta.get("created"),
+         "validation P@1": meta["metrics"].get("val_precision@1"),
+         "test P@1": meta["metrics"].get("test_precision@1"),
+         "micro-F1 (test)": meta["metrics"].get("test_micro_f1")}
+        for name in options for v, meta in reversed(models[name]["versions"].items())])
+    st.dataframe(history, hide_index=True, width="stretch", column_config={
+        "description": st.column_config.TextColumn(width="large"),
+        "validation P@1": st.column_config.NumberColumn(format="percent"),
+        "test P@1": st.column_config.NumberColumn(format="percent"),
+        "micro-F1 (test)": st.column_config.NumberColumn(format="%.3f"),
+    })
+    st.caption("La production est la meilleure version sur la **validation** : une nouvelle version n'y passe que si "
+               "elle fait mieux (le test sert seulement à mesurer). Les autres versions restent utilisables pour "
+               "comparer : barre latérale, ou `?version=v1` dans l'API.")

@@ -2,7 +2,8 @@
 
 Prédire les tags d'une question StackOverflow à partir de son titre (multi-label, 50 tags les plus fréquents).
 Deux approches comparées sur le même protocole : **TF-IDF + régression logistique** et **fine-tuning d'un transformer**
-(`sentence-transformers/all-mpnet-base-v2`), servies par une **API FastAPI**.
+(`sentence-transformers/all-mpnet-base-v2`), **versionnées**, servies par une **API FastAPI** et une
+**interface Streamlit**, déployées comme **deux micro-services Docker**.
 
 ## Structure
 
@@ -10,40 +11,72 @@ Deux approches comparées sur le même protocole : **TF-IDF + régression logist
 data/stackoverflow_posts.csv                    données (1 ligne = 1 couple post/tag)
 src/tagging.py                                  préparation des données, split, seuil, métriques (partagés)
 src/predict_position_title_stackoverflow.ipynb  POC : EDA, deux approches, comparaison
-src/models.py                                   les deux modèles : entraînement, sauvegarde (checkpoints), chargement
-src/train.py                                    entraîne et sauvegarde les modèles dans models/
-src/api.py                                      API FastAPI (question unique + fichier)
+src/models.py                                   modèles servis (TF-IDF, transformer ONNX) + registre des versions
+src/transformer.py                              transformer complet (PyTorch) : fine-tuning, checkpoints
+src/train.py                                    entraîne : chaque exécution crée une nouvelle version
+src/compress.py                                 compresse le transformer pour la production (nouvelle version ONNX)
+src/api.py                                      API FastAPI (question unique + fichier, choix de la version)
 src/ui.py                                       interface web Streamlit (appelle l'API)
-run.py                                          lance l'API + l'interface en une commande
-scripts/upload_models.py                        publie models/ sur le Hub Hugging Face (déploiement)
-Dockerfile                                      image de déploiement (Hugging Face Spaces)
-tests/                                          tests de l'API et de l'interface (pytest)
-models/                                         modèles entraînés (non versionnés, produits par train.py)
+run.py                                          lance l'API + l'interface en local, sans Docker
+scripts/upload_models.py                        publie models/ sur le Hub Hugging Face
+docker/api.Dockerfile, docker/ui.Dockerfile     une image par service
+docker-compose.yml                              les deux services en local, avec les limites de l'hébergement
+render.yaml                                     déploiement sur Render (Blueprint)
+requirements/api.txt, requirements/ui.txt       dépendances (versions figées) de chaque service
+tests/                                          tests de l'API, de l'interface, des versions et du modèle déployé
+models/                                         versions des modèles (non versionnées dans git, publiées sur le Hub)
 ```
 
-## Installation
+## Installation (développement)
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate      # Linux/Mac : source .venv/bin/activate
-pip install -r requirements-dev.txt                  # appli + pytest + jupyter
+pip install -r requirements.txt                      # les deux services + PyTorch, ONNX, pytest, jupyter
 ```
 
-## 1. Entraîner et sauvegarder les modèles
+## 1. Entraîner, versionner, compresser
 
 ```bash
-python src/train.py --model tfidf          # quelques secondes
-python src/train.py --model transformer    # ≈ 40 min sur CPU, ≈ 2 min sur GPU
+python src/train.py --model tfidf                          # nouvelle version models/tfidf/v<N> (quelques secondes)
+python src/train.py --model tfidf --tfidf-features word    # variante plus légère (mots seuls)
+python src/train.py --model transformer                    # fine-tuning : ≈ 40 min sur CPU, ≈ 2 min sur GPU
+python src/compress.py                                     # nouvelle version models/transformer/v<N> (≈ 3 min)
 ```
 
-Chaque modèle est un dossier `models/<nom>/` : les poids (`model.joblib` pour TF-IDF ;
-`model.safetensors` + tokenizer pour le transformer) et `meta.json` (tags, seuil de décision, métriques).
-Pour le transformer, le meilleur epoch (precision@1 de validation) est sauvegardé comme **checkpoint** à chaque amélioration.
+### Versions des modèles
 
-## Tout lancer en une commande
-
-```bash
-python run.py        # API (:8000) + interface (:8501), ouvre le navigateur ; Ctrl+C arrête les deux
 ```
+models/tfidf/v1/, v2/ …               une version = un dossier : poids + meta.json
+models/transformer/v1/, v2/ …         (description, date, seuil, métriques de validation et de test)
+models/checkpoints/transformer/       checkpoint PyTorch du fine-tuning (meilleur epoch), source de compress.py
+```
+
+- Chaque entraînement ou compression crée une **nouvelle version** : rien n'est écrasé.
+- **Production** = la version la plus performante **sur la validation** (precision@1 ; à égalité, la plus récente).
+  Une nouvelle version ne passe en production que si elle fait mieux ; le test sert seulement à mesurer.
+- Les autres versions restent **utilisables pour comparer** : `?version=v1` dans l'API, menu *Version* dans l'interface.
+  Elles sont chargées à la demande (une seule à la fois en plus de la production, pour tenir dans 512 Mo).
+
+| Version | Description | val P@1 | test P@1 | micro-F1 | |
+|---|---|---|---|---|---|
+| tfidf v1 | TF-IDF mots + caractères | 0.646 | 0.651 | 0.575 | **production** |
+| tfidf v2 | TF-IDF mots seuls (plus léger) | 0.605 | 0.604 | 0.518 | |
+| transformer v1 | MPNet compressé, tout en int8 | 0.683 | 0.690 | 0.596 | |
+| transformer v2 | MPNet compressé, int8 sauf 12 couches | 0.707 | 0.716 | 0.608 | **production** |
+
+### Compression pour la production
+
+L'hébergement gratuit offre 512 Mo de RAM et 0,1 CPU, alors que le transformer PyTorch en demande ~860 Mo.
+`compress.py` l'exporte en ONNX (exécuté par onnxruntime, sans PyTorch) et quantifie ses poids en int8, sauf les
+12 couches les plus sensibles (2ᵉ couche du réseau feed-forward de chaque bloc) : tout quantifier (transformer v1)
+fait passer la precision@1 sous le critère de succès de 70 %. Variantes comparées sur la validation, seuil recalé
+sur la validation.
+
+| Transformer | precision@1 (test) | fichier | RAM | temps / question (1 cœur) |
+|---|---|---|---|---|
+| PyTorch complet (checkpoint) | 0.711 | 418 Mo | ~860 Mo | 103 ms |
+| ONNX tout int8 (v1) | 0.690 | 105 Mo | ~180 Mo | 31 ms |
+| **ONNX int8 partiel (v2, production)** | **0.716** | 254 Mo | ~330 Mo | 39 ms |
 
 ## 2. API
 
@@ -55,16 +88,19 @@ Documentation interactive : http://127.0.0.1:8000/docs
 
 | Route | Entrée | Sortie |
 |---|---|---|
-| `GET /health` | — | modèles chargés, seuils, métriques |
-| `POST /predict` | JSON `{"title": "..."}` | tags suggérés + `top_k` scores |
+| `GET /health` | — | chaque modèle : version en production, toutes les versions (métriques, chargée ou non) |
+| `POST /predict` | JSON `{"title": "..."}` | tags suggérés + `top_k` scores, modèle et version utilisés |
 | `POST /predict/batch` | fichier `.csv` (colonne `title`) ou `.txt` (un titre par ligne) | une prédiction par titre |
 
-Paramètres de requête communs : `model` (`transformer` par défaut s'il est entraîné, sinon `tfidf`) et `k` (nombre de tags scorés, 3 par défaut).
+Paramètres de requête communs : `model` (`transformer` par défaut, sinon `tfidf`), `version` (la production par défaut)
+et `k` (nombre de tags scorés, 3 par défaut).
 
 ```bash
 curl -X POST localhost:8000/predict -H "Content-Type: application/json" \
      -d '{"title": "How to merge two dictionaries in Python?"}'
-curl -X POST "localhost:8000/predict/batch?k=2" -F "file=@questions.csv"
+curl -X POST "localhost:8000/predict?model=transformer&version=v1" -H "Content-Type: application/json" \
+     -d '{"title": "How to merge two dictionaries in Python?"}'
+curl -X POST "localhost:8000/predict/batch?model=tfidf&k=2" -F "file=@data/sample_questions.csv"
 ```
 
 ## 3. Interface web (Streamlit)
@@ -75,32 +111,45 @@ L'interface n'appelle que l'API (elle ne charge aucun modèle) : lancer d'abord 
 streamlit run src/ui.py          # http://localhost:8501
 ```
 
-- onglet **Une question** : tags suggérés + scores des k meilleurs tags ;
-- onglet **Un fichier de questions** : `.csv` (colonne `title`) ou `.txt`, tableau des résultats téléchargeable en CSV
-  (exemple : `data/sample_questions.csv`).
+- barre latérale : modèle, **version** (la production par défaut), nombre de tags ;
+- onglet **Une question** : tags suggérés + scores des k meilleurs tags, comparaison des deux modèles ;
+- onglet **Un fichier de questions** : `.csv` (colonne `title`) ou `.txt`, résultats téléchargeables en CSV
+  (exemple : `data/sample_questions.csv`) ;
+- onglet **Les modèles** : scores des versions en production et historique de toutes les versions.
 
-Choix du modèle et de k dans la barre latérale. Adresse de l'API : variable d'environnement `API_URL` (défaut `http://127.0.0.1:8000`).
+Adresse de l'API : variable d'environnement `API_URL` (défaut `http://127.0.0.1:8000`).
 
-## 4. Déploiement (Hugging Face Spaces, Docker)
+Les deux en une commande, sans Docker : `python run.py` (Ctrl+C arrête les deux).
 
-Le Space construit l'image du `Dockerfile` : l'API tourne dans le conteneur (port interne 8000),
-l'interface Streamlit est publique (port 7860). Les poids (~450 Mo) ne sont pas dans l'image :
-ils sont publiés une fois sur le Hub et téléchargés au premier démarrage.
+## 4. Déploiement : deux micro-services Docker sur Render
 
-1. Publier les modèles entraînés (token Hugging Face avec droit *write*) :
+| Service | Image | Contenu |
+|---|---|---|
+| API | `docker/api.Dockerfile` | FastAPI + toutes les versions servies, **sans PyTorch** (~330 Mo de RAM en production) |
+| Interface | `docker/ui.Dockerfile` | Streamlit seul (~55 Mo de RAM), appelle l'API à l'adresse `API_URL` |
+
+Les modèles ne sont pas dans git : ils sont publiés sur le Hub Hugging Face et l'image de l'API les télécharge
+à la construction (`MODEL_REPO`, par défaut `Jiro-science/stackoverflow-tagger` ; seuls `tfidf/v*` et
+`transformer/v*` sont téléchargés, pas le checkpoint PyTorch).
+
+1. Publier les modèles (token Hugging Face avec droit *write*) :
    ```bash
    hf auth login
-   python scripts/upload_models.py <utilisateur>/stackoverflow-tagger
+   python scripts/upload_models.py Jiro-science/stackoverflow-tagger
    ```
-2. Créer un Space **Docker** (vide) sur huggingface.co, puis dans *Settings → Variables* :
-   `MODEL_REPO = <utilisateur>/stackoverflow-tagger` (et le secret `HF_TOKEN` si ce dépôt est privé).
-3. Pousser le code sur le Space (le README du Space doit commencer par l'en-tête YAML `sdk: docker`, `app_port: 7860`).
+2. Sur render.com : *New → Blueprint*, choisir ce dépôt GitHub. `render.yaml` crée les deux services (offre gratuite)
+   et donne à l'interface l'adresse publique de l'API.
 
-Tester l'image en local :
+Tester les deux services en local, avec les limites de l'offre gratuite de Render (512 Mo, 0,1 CPU) :
 ```bash
-docker build -t stackoverflow-tagger .
-docker run -p 7860:7860 -v "$(pwd)/models:/home/user/app/models" stackoverflow-tagger   # http://localhost:7860
+docker compose up --build        # interface http://localhost:8501, API http://localhost:8000/docs
 ```
+
+Mesuré dans ces conditions : API prête en ≈ 2 min ; ≈ 0,5 s par question avec le transformer ; une ancienne
+version du transformer se charge en ≈ 15 s la première fois (mémoire max ≈ 430 Mo) ; fichier de 300 titres :
+≈ 3 min avec le transformer, ≈ 1 s avec TF-IDF. Les services gratuits s'endorment après 15 min sans visite.
+
+Pourquoi pas Hugging Face Spaces : les Spaces Docker demandent désormais un abonnement PRO.
 
 ## Tests
 
@@ -108,12 +157,17 @@ docker run -p 7860:7860 -v "$(pwd)/models:/home/user/app/models" stackoverflow-t
 pytest -q
 ```
 
+API (routes, erreurs, fichiers, versions), registre (production = meilleure version sur la validation, nouvelles
+versions sans écrasement, mémoire bornée), interface (Streamlit AppTest), absence de PyTorch dans l'API déployée,
+et critère de succès du transformer en production (precision@1 ≥ 0,70).
+
 ## Résultats (test, 578 titres)
 
 | Modèle | precision@1 | micro-F1 | macro-F1 |
 |---|---|---|---|
 | Baseline (fréquence) | 0.131 | 0.155 | 0.009 |
-| TF-IDF + LogReg | 0.651 | 0.575 | 0.517 |
-| **Transformer (all-mpnet-base-v2)** | **0.711** | **0.616** | **0.553** |
+| TF-IDF + LogReg (tfidf v1) | 0.651 | 0.575 | 0.517 |
+| Transformer all-mpnet-base-v2 (PyTorch) | 0.711 | 0.616 | 0.553 |
+| **Transformer compressé (transformer v2, en production)** | **0.716** | **0.608** | **0.549** |
 
-Critère de succès (precision@1 ≥ 0,70) : atteint par le transformer.
+Critère de succès (precision@1 ≥ 0,70) : atteint par le transformer, et par sa version compressée en production.

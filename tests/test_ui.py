@@ -11,9 +11,9 @@ UI = str(Path(__file__).resolve().parents[1] / "src" / "ui.py")
 
 
 @pytest.fixture
-def api_backend(monkeypatch, tiny_model):
-    """Route the UI's HTTP calls to an in-memory API serving the tiny model."""
-    with TestClient(create_app({"tfidf": tiny_model})) as client:
+def api_backend(monkeypatch, registry):
+    """Route the UI's HTTP calls to an in-memory API serving the tiny models (tfidf v1 in production, v2)."""
+    with TestClient(create_app(registry)) as client:
         def fake_request(method, url, timeout=None, **kwargs):
             return client.request(method, url.replace("http://127.0.0.1:8000", ""), **kwargs)
         monkeypatch.setattr(httpx, "request", fake_request)
@@ -37,6 +37,19 @@ def test_ui_example_button_fills_and_predicts(api_backend):
     assert not at.exception and not at.error
     assert at.text_input[0].value == example.label
     assert any('chip top">sql<' in m.value for m in at.markdown)
+
+
+def test_ui_defaults_to_production_and_can_use_an_older_version(api_backend):
+    at = AppTest.from_file(UI, default_timeout=30).run()
+    version = at.selectbox[0]
+    assert version.value == "v1" and version.options[1].startswith("v1 — production")  # newest first
+    at.text_input[0].input("sql join two tables")
+    at.button[0].click().run()
+    assert any("Version v1" in m.value for m in at.markdown)
+    at.selectbox[0].select("v2").run()
+    assert "la production reste **v1**" in at.info[0].value
+    at.button[0].click().run()
+    assert not at.exception and any("Version v2" in m.value for m in at.markdown)
 
 
 def test_ui_reports_api_down(monkeypatch):

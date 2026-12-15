@@ -1,29 +1,33 @@
-"""The two tag models: training, saving (checkpoints) and loading.
+"""The tag models served by the API (TF-IDF, compressed transformer) and the registry of their versions.
 
-Both expose the same interface (`TagModel`), so the API does not care which one it serves.
-A saved model is a directory holding the weights plus `meta.json` (tags, decision threshold, metrics).
+Every model exposes the same interface (`TagModel`), so the API does not care which one it serves.
+A saved version is a directory models/<name>/v<N>/ holding the weights plus `meta.json`
+(description, creation date, tags, decision threshold, metrics).
+Light dependencies only (no PyTorch): training the transformer lives in transformer.py.
 """
 from __future__ import annotations
 
-import copy
+import datetime
+import gc
 import json
-import math
 import os
-import time
+import re
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import joblib
 import numpy as np
-import torch
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.pipeline import make_pipeline, make_union
 
-from tagging import SEED, binarize, evaluate, tune_threshold
+from tagging import binarize, tune_threshold
 
 MODELS_DIR = Path(__file__).resolve().parents[1] / "models"
-TRANSFORMER_NAME = "sentence-transformers/all-mpnet-base-v2"
+CHECKPOINTS_DIR = MODELS_DIR / "checkpoints"  # training artefacts, not served
+SELECTION_METRIC = "val_precision@1"  # production = best version on the validation set, never on the test set
 
 
 class TagModel:
@@ -31,10 +35,13 @@ class TagModel:
 
     name: str
 
-    def __init__(self, tags: list[str], threshold: float, metrics: dict | None = None):
+    def __init__(self, tags: list[str], threshold: float, metrics: dict | None = None, description: str = "",
+                 created: str | None = None):
         self.tags = list(tags)
         self.threshold = round(float(threshold), 4)
         self.metrics = metrics or {}
+        self.description = description
+        self.created = created or datetime.date.today().isoformat()
 
     def scores(self, titles: list[str]) -> np.ndarray:
         raise NotImplementedError
@@ -55,30 +62,39 @@ class TagModel:
         return results
 
     def _write_meta(self, directory: Path) -> None:
-        meta = {"model": self.name, "tags": self.tags, "threshold": self.threshold, "metrics": self.metrics}
-        (directory / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        meta = {"model": self.name, "description": self.description, "created": self.created,
+                "tags": self.tags, "threshold": self.threshold, "metrics": self.metrics}
+        (Path(directory) / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     @staticmethod
     def _read_meta(directory: Path) -> dict:
-        return json.loads((Path(directory) / "meta.json").read_text(encoding="utf-8"))
+        return read_meta(directory)
+
+    @staticmethod
+    def _meta_kwargs(meta: dict) -> dict:
+        return {"metrics": meta.get("metrics"), "description": meta.get("description", ""),
+                "created": meta.get("created")}
+
+
+def read_meta(directory: Path) -> dict:
+    return json.loads((Path(directory) / "meta.json").read_text(encoding="utf-8"))
 
 
 # --- Approach 1: TF-IDF + logistic regression -------------------------------------------------
 
-def build_tfidf_pipeline(C: float = 4.0):
-    features = make_union(
-        # keeps c#, c++, .net, asp.net as single tokens
-        TfidfVectorizer(ngram_range=(1, 2), token_pattern=r"(?u)[\w#+.]*\w[#+]*", sublinear_tf=True),
-        TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True, min_df=2),
-    )
+def build_tfidf_pipeline(C: float = 4.0, char_ngrams: bool = True):
+    # keeps c#, c++, .net, asp.net as single tokens
+    words = TfidfVectorizer(ngram_range=(1, 2), token_pattern=r"(?u)[\w#+.]*\w[#+]*", sublinear_tf=True)
+    features = make_union(words, TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), sublinear_tf=True,
+                                                 min_df=2)) if char_ngrams else words
     return make_pipeline(features, OneVsRestClassifier(LogisticRegression(C=C, max_iter=1000), n_jobs=-1))
 
 
 class TfidfTagModel(TagModel):
     name = "tfidf"
 
-    def __init__(self, pipeline, tags, threshold, metrics=None):
-        super().__init__(tags, threshold, metrics)
+    def __init__(self, pipeline, tags, threshold, **kwargs):
+        super().__init__(tags, threshold, **kwargs)
         self.pipeline = pipeline
 
     def scores(self, titles):
@@ -93,137 +109,164 @@ class TfidfTagModel(TagModel):
     @classmethod
     def load(cls, directory: Path) -> "TfidfTagModel":
         meta = cls._read_meta(directory)
-        return cls(joblib.load(Path(directory) / "model.joblib"), meta["tags"], meta["threshold"], meta["metrics"])
+        return cls(joblib.load(Path(directory) / "model.joblib"), meta["tags"], meta["threshold"],
+                   **cls._meta_kwargs(meta))
 
 
-def train_tfidf(X_train, Y_train, X_val, Y_val, tags, C: float = 4.0) -> TfidfTagModel:
-    pipeline = build_tfidf_pipeline(C).fit(X_train, Y_train)
+def train_tfidf(X_train, Y_train, X_val, Y_val, tags, C: float = 4.0, char_ngrams: bool = True) -> TfidfTagModel:
+    pipeline = build_tfidf_pipeline(C, char_ngrams).fit(X_train, Y_train)
     threshold = tune_threshold(Y_val, pipeline.predict_proba(X_val))
-    return TfidfTagModel(pipeline, tags, threshold)
+    features = "mots (1-2 grammes) + caractères (2-5 grammes)" if char_ngrams else "mots (1-2 grammes) seuls"
+    return TfidfTagModel(pipeline, tags, threshold,
+                         description=f"TF-IDF {features}, régression logistique (C={C:g}) par tag")
 
 
-# --- Approach 2: fine-tuned transformer -------------------------------------------------------
+# --- Approach 2, deployed version: the transformer compressed to ONNX --------------------------
 
-class TransformerTagModel(TagModel):
+class OnnxTagModel(TagModel):
+    """The fine-tuned transformer exported to ONNX, weights quantized to int8 (see compress.py).
+
+    Runs with onnxruntime + tokenizers only: no PyTorch, ~330 MB of RAM instead of ~860 MB.
+    """
     name = "transformer"
-    MAX_LENGTH = 48  # titles are at most 42 tokens
 
-    def __init__(self, model, tokenizer, tags, threshold, metrics=None, device=None):
-        super().__init__(tags, threshold, metrics)
-        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.model = model.to(self.device).eval()
-        self.tokenizer = tokenizer
+    def __init__(self, session, tokenizer, tags, threshold, **kwargs):
+        super().__init__(tags, threshold, **kwargs)
+        self.session = session
+        self.tokenizer = tokenizer  # padding and truncation are stored in tokenizer.json
 
-    def encode(self, titles):
-        return self.tokenizer(list(titles), padding=True, truncation=True, max_length=self.MAX_LENGTH,
-                              return_tensors="pt").to(self.device)
-
-    @torch.no_grad()
-    def scores(self, titles, batch_size: int = 128):
-        self.model.eval()
+    def scores(self, titles, batch_size: int = 32):
         titles = list(titles)
-        out = [torch.sigmoid(self.model(**self.encode(titles[i : i + batch_size])).logits).float().cpu().numpy()
-               for i in range(0, len(titles), batch_size)]
-        return np.vstack(out)
+        # Titles sorted by length: a batch is padded to its longest title, so similar lengths waste less compute.
+        order = np.argsort([len(t) for t in titles], kind="stable")
+        out = np.empty((len(titles), len(self.tags)), dtype=np.float32)
+        for i in range(0, len(titles), batch_size):
+            idx = order[i : i + batch_size]
+            encodings = self.tokenizer.encode_batch([titles[j] for j in idx])
+            feeds = {"input_ids": np.array([e.ids for e in encodings], dtype=np.int64),
+                     "attention_mask": np.array([e.attention_mask for e in encodings], dtype=np.int64)}
+            logits = self.session.run(["logits"], feeds)[0]
+            out[idx] = 1 / (1 + np.exp(-logits))
+        return out
 
-    def save(self, directory: Path) -> None:
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        self.model.save_pretrained(directory)
-        self.tokenizer.save_pretrained(directory)
-        self._write_meta(directory)
+    @staticmethod
+    def open_files(directory: Path):
+        """(onnxruntime session, tokenizer) from model.onnx (+ model.onnx.data) and tokenizer.json."""
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = int(os.environ.get("ONNX_THREADS", "0"))  # 0 = all cores
+        session = ort.InferenceSession(str(Path(directory) / "model.onnx"), options,
+                                       providers=["CPUExecutionProvider"])
+        return session, Tokenizer.from_file(str(Path(directory) / "tokenizer.json"))
 
     @classmethod
-    def load(cls, directory: Path, device=None) -> "TransformerTagModel":
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
+    def load(cls, directory: Path) -> "OnnxTagModel":
         meta = cls._read_meta(directory)
-        model = AutoModelForSequenceClassification.from_pretrained(directory)
-        tokenizer = AutoTokenizer.from_pretrained(directory)
-        return cls(model, tokenizer, meta["tags"], meta["threshold"], meta["metrics"], device)
+        return cls(*cls.open_files(directory), meta["tags"], meta["threshold"], **cls._meta_kwargs(meta))
 
 
-def train_transformer(X_train, Y_train, X_val, Y_val, tags, checkpoint_dir: Path,
-                      model_name: str = TRANSFORMER_NAME, epochs: int = 8, batch_size: int = 32,
-                      encoder_lr: float = 5e-5, head_lr: float = 1e-3, pos_weight: float = 5.0,
-                      seed: int = SEED, log=print) -> TransformerTagModel:
-    """Fine-tune `model_name`; after each epoch the best model so far (val precision@1) is saved to `checkpoint_dir`."""
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
+def load_model(directory: Path) -> TagModel:
+    """One saved version, whatever its format (recognised by its weights file)."""
+    directory = Path(directory)
+    if (directory / "model.joblib").exists():
+        return TfidfTagModel.load(directory)
+    if (directory / "model.onnx").exists():
+        return OnnxTagModel.load(directory)
+    if (directory / "model.safetensors").exists():  # full PyTorch version: needs torch, not deployed
+        from transformer import TransformerTagModel
 
-    torch.manual_seed(seed)
-    rng = np.random.default_rng(seed)
-    n_tags = len(tags)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        model_name, num_labels=n_tags, problem_type="multi_label_classification",
-        id2label=dict(enumerate(tags)), label2id={t: i for i, t in enumerate(tags)},
-    )
-    tm = TransformerTagModel(model, AutoTokenizer.from_pretrained(model_name), tags, threshold=0.5)
-    device = tm.device
+        return TransformerTagModel.load(directory, device="cpu")
+    raise FileNotFoundError(f"No model weights in {directory}")
 
-    # Start from the prior: output bias = log-odds of each tag's frequency (otherwise BCE collapses to "no tag").
-    out_layer = [m for n, m in model.named_modules()
-                 if n.startswith("classifier") and isinstance(m, torch.nn.Linear) and m.out_features == n_tags][-1]
-    prior = Y_train.mean(axis=0).clip(1e-3)
-    with torch.no_grad():
-        out_layer.bias.copy_(torch.tensor(np.log(prior / (1 - prior)), dtype=torch.float))
 
-    is_head = lambda name: name.startswith("classifier")
-    optimizer = torch.optim.AdamW([
-        {"params": [p for n, p in model.named_parameters() if not is_head(n)], "lr": encoder_lr},
-        {"params": [p for n, p in model.named_parameters() if is_head(n)], "lr": head_lr},
-    ], weight_decay=0.01)
-    loss_fn = torch.nn.BCEWithLogitsLoss(pos_weight=torch.full((n_tags,), pos_weight, device=device))
-    n_steps = epochs * math.ceil(len(X_train) / batch_size)
-    scheduler = get_linear_schedule_with_warmup(optimizer, int(0.1 * n_steps), n_steps)
+# --- Versions ---------------------------------------------------------------------------------
 
-    X_train = np.asarray(X_train)
-    best_p1, best_state, t0 = -1.0, None, time.time()
-    for epoch in range(1, epochs + 1):
-        model.train()
-        losses = []
-        order = rng.permutation(len(X_train))
-        for i in range(0, len(X_train), batch_size):
-            idx = order[i : i + batch_size]
-            batch = tm.encode(X_train[idx])
-            labels = torch.tensor(Y_train[idx], dtype=torch.float, device=device)
-            loss = loss_fn(model(**batch).logits, labels)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step(); scheduler.step(); optimizer.zero_grad()
-            losses.append(loss.item())
-        val_scores = tm.scores(X_val)
-        metrics = evaluate(Y_val, val_scores, tune_threshold(Y_val, val_scores))
-        log(f"epoch {epoch} | loss {np.mean(losses):.4f} | val P@1 {metrics['precision@1']:.3f} "
-            f"micro-F1 {metrics['micro_f1']:.3f} | {time.time() - t0:.0f}s")
-        if metrics["precision@1"] > best_p1:
-            best_p1, best_state = metrics["precision@1"], copy.deepcopy(model.state_dict())
-            tm.threshold = tune_threshold(Y_val, val_scores)
-            tm.metrics = {"best_epoch": epoch, "val_precision@1": round(float(best_p1), 4)}
-            tm.save(checkpoint_dir)  # checkpoint of the best epoch so far
-            log(f"   checkpoint saved -> {checkpoint_dir}")
-    model.load_state_dict(best_state)
-    return tm
+def version_number(version: str) -> int:
+    match = re.fullmatch(r"v(\d+)", version)
+    return int(match.group(1)) if match else -1
+
+
+def next_version_dir(name: str, models_dir: Path = MODELS_DIR) -> Path:
+    """models/<name>/v<N+1>: every training or compression creates a new version, nothing is overwritten."""
+    existing = [version_number(p.name) for p in (Path(models_dir) / name).glob("v*")]
+    return Path(models_dir) / name / f"v{max(existing, default=0) + 1}"
+
+
+class ModelRegistry:
+    """Every version of every model found in models/<name>/v<N>/.
+
+    The production version of a model is its best version on the validation set (precision@1; ties: the newest),
+    so a new version only goes to production if it does better. Production versions are loaded at startup;
+    another version is loaded on demand, and at most `max_extra` of them stay in memory (512 MB of RAM online).
+    """
+
+    def __init__(self, models_dir: Path = MODELS_DIR, max_extra: int | None = None):
+        self.dir = Path(models_dir)
+        self.max_extra = int(os.environ.get("MAX_EXTRA_VERSIONS", "1")) if max_extra is None else max_extra
+        self.versions: dict[str, dict[str, dict]] = {}  # name -> version -> meta
+        for model_dir in sorted(self.dir.iterdir()) if self.dir.is_dir() else []:
+            found = {v.name: read_meta(v) for v in model_dir.glob("v*")
+                     if version_number(v.name) > 0 and (v / "meta.json").exists()}
+            if found:
+                self.versions[model_dir.name] = dict(sorted(found.items(), key=lambda kv: version_number(kv[0])))
+        self.production = {name: max(found, key=lambda v: (found[v].get("metrics", {}).get(SELECTION_METRIC, 0),
+                                                           version_number(v)))
+                           for name, found in self.versions.items()}
+        self._loaded: dict[tuple[str, str], TagModel] = {}
+        self._extra: OrderedDict[tuple[str, str], None] = OrderedDict()  # loaded non-production versions, LRU
+        self._lock = threading.Lock()
+
+    def load_production(self) -> None:
+        for name, version in self.production.items():
+            self.get(name, version)
+
+    def resolve(self, name: str, version: str | None = None) -> str:
+        """The version to use (production by default); KeyError if the model or the version does not exist."""
+        if name not in self.versions:
+            raise KeyError(f"Model '{name}' does not exist (available: {sorted(self.versions)})")
+        version = version or self.production[name]
+        if version not in self.versions[name]:
+            raise KeyError(f"Version '{version}' of '{name}' does not exist (available: {list(self.versions[name])})")
+        return version
+
+    def get(self, name: str, version: str | None = None) -> TagModel:
+        key = (name, self.resolve(name, version))
+        with self._lock:
+            if key in self._loaded:
+                if key in self._extra:
+                    self._extra.move_to_end(key)
+                return self._loaded[key]
+            is_extra = key[1] != self.production[name]
+            if is_extra:  # free memory before loading another non-production version
+                while self._extra and len(self._extra) >= self.max_extra:
+                    del self._loaded[self._extra.popitem(last=False)[0]]
+                gc.collect()
+            model = load_model(self.dir / name / key[1])
+            self._loaded[key] = model
+            if is_extra:
+                self._extra[key] = None
+            return model
+
+    def describe(self) -> dict:
+        """What /health shows: every version of every model, which one is in production, which are loaded."""
+        return {name: {"production": self.production[name],
+                       "versions": {v: {"description": meta.get("description", ""), "created": meta.get("created"),
+                                        "threshold": meta["threshold"], "metrics": meta.get("metrics", {}),
+                                        "loaded": (name, v) in self._loaded}
+                                    for v, meta in found.items()}}
+                for name, found in self.versions.items()}
 
 
 def download_models(models_dir: Path = MODELS_DIR) -> None:
-    """In deployment the weights are not in the image: fetch them from the Hugging Face Hub repo named
-    by the MODEL_REPO environment variable (e.g. "user/stackoverflow-tagger"), unless already there."""
+    """Fetch every served version (tfidf/v*, transformer/v*) from the Hugging Face Hub repo named by the
+    MODEL_REPO environment variable (e.g. "user/stackoverflow-tagger"), unless models_dir already has versions."""
     repo = os.environ.get("MODEL_REPO")
-    if not repo or any(Path(models_dir).glob("*/meta.json")):
+    if not repo or any(Path(models_dir).glob("*/v*/meta.json")):
         return
     from huggingface_hub import snapshot_download
 
     print(f"Downloading the models from the Hugging Face Hub: {repo} ...", flush=True)
-    snapshot_download(repo_id=repo, local_dir=models_dir, token=os.environ.get("HF_TOKEN"))
-
-
-def load_models(models_dir: Path = MODELS_DIR) -> dict[str, TagModel]:
-    """Every model found in `models_dir` (tfidf/ and/or transformer/), keyed by name."""
-    models_dir = Path(models_dir)
-    download_models(models_dir)
-    found = {}
-    if (models_dir / "tfidf" / "meta.json").exists():
-        found["tfidf"] = TfidfTagModel.load(models_dir / "tfidf")
-    if (models_dir / "transformer" / "meta.json").exists():
-        found["transformer"] = TransformerTagModel.load(models_dir / "transformer")
-    return found
+    snapshot_download(repo_id=repo, local_dir=models_dir, token=os.environ.get("HF_TOKEN"),
+                      allow_patterns=["tfidf/v*/*", "transformer/v*/*"])
