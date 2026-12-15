@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -204,9 +205,22 @@ def train_transformer(X_train, Y_train, X_val, Y_val, tags, checkpoint_dir: Path
     return tm
 
 
+def download_models(models_dir: Path = MODELS_DIR) -> None:
+    """In deployment the weights are not in the image: fetch them from the Hugging Face Hub repo named
+    by the MODEL_REPO environment variable (e.g. "user/stackoverflow-tagger"), unless already there."""
+    repo = os.environ.get("MODEL_REPO")
+    if not repo or any(Path(models_dir).glob("*/meta.json")):
+        return
+    from huggingface_hub import snapshot_download
+
+    print(f"Downloading the models from the Hugging Face Hub: {repo} ...", flush=True)
+    snapshot_download(repo_id=repo, local_dir=models_dir, token=os.environ.get("HF_TOKEN"))
+
+
 def load_models(models_dir: Path = MODELS_DIR) -> dict[str, TagModel]:
     """Every model found in `models_dir` (tfidf/ and/or transformer/), keyed by name."""
     models_dir = Path(models_dir)
+    download_models(models_dir)
     found = {}
     if (models_dir / "tfidf" / "meta.json").exists():
         found["tfidf"] = TfidfTagModel.load(models_dir / "tfidf")

@@ -15,10 +15,12 @@ ROOT = Path(__file__).resolve().parent
 API_HOST = os.environ.get("API_HOST", "127.0.0.1")
 API_PORT = os.environ.get("API_PORT", "8000")
 UI_PORT = os.environ.get("UI_PORT", "8501")
+# first start of a deployment downloads the models (~450 MB) before the API answers
+API_START_TIMEOUT = float(os.environ.get("API_START_TIMEOUT", "900"))
 
 
-def wait_for_api(url: str, api: subprocess.Popen, timeout: float = 180) -> None:
-    """Loading the transformer can take a while: poll /health until the API answers."""
+def wait_for_api(url: str, api: subprocess.Popen, timeout: float = API_START_TIMEOUT) -> None:
+    """Loading (or downloading) the transformer can take a while: poll /health until the API answers."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if api.poll() is not None:

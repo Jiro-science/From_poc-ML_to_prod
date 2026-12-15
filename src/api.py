@@ -76,6 +76,8 @@ def create_app(models: dict[str, TagModel] | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.models = models if models is not None else load_models()
+        for model in app.state.models.values():  # warm-up: the first PyTorch call is slow (~30 s on CPU)
+            model.predict(["warm-up"], k=1)
         yield
 
     app = FastAPI(title="StackOverflow tag suggester", version="1.0", lifespan=lifespan,

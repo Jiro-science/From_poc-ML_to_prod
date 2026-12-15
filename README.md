@@ -15,6 +15,8 @@ src/train.py                                    entraîne et sauvegarde les mod�
 src/api.py                                      API FastAPI (question unique + fichier)
 src/ui.py                                       interface web Streamlit (appelle l'API)
 run.py                                          lance l'API + l'interface en une commande
+scripts/upload_models.py                        publie models/ sur le Hub Hugging Face (déploiement)
+Dockerfile                                      image de déploiement (Hugging Face Spaces)
 tests/                                          tests de l'API et de l'interface (pytest)
 models/                                         modèles entraînés (non versionnés, produits par train.py)
 ```
@@ -23,7 +25,7 @@ models/                                         modèles entraînés (non versio
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate      # Linux/Mac : source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt                  # appli + pytest + jupyter
 ```
 
 ## 1. Entraîner et sauvegarder les modèles
@@ -78,6 +80,27 @@ streamlit run src/ui.py          # http://localhost:8501
   (exemple : `data/sample_questions.csv`).
 
 Choix du modèle et de k dans la barre latérale. Adresse de l'API : variable d'environnement `API_URL` (défaut `http://127.0.0.1:8000`).
+
+## 4. Déploiement (Hugging Face Spaces, Docker)
+
+Le Space construit l'image du `Dockerfile` : l'API tourne dans le conteneur (port interne 8000),
+l'interface Streamlit est publique (port 7860). Les poids (~450 Mo) ne sont pas dans l'image :
+ils sont publiés une fois sur le Hub et téléchargés au premier démarrage.
+
+1. Publier les modèles entraînés (token Hugging Face avec droit *write*) :
+   ```bash
+   hf auth login
+   python scripts/upload_models.py <utilisateur>/stackoverflow-tagger
+   ```
+2. Créer un Space **Docker** (vide) sur huggingface.co, puis dans *Settings → Variables* :
+   `MODEL_REPO = <utilisateur>/stackoverflow-tagger` (et le secret `HF_TOKEN` si ce dépôt est privé).
+3. Pousser le code sur le Space (le README du Space doit commencer par l'en-tête YAML `sdk: docker`, `app_port: 7860`).
+
+Tester l'image en local :
+```bash
+docker build -t stackoverflow-tagger .
+docker run -p 7860:7860 -v "$(pwd)/models:/home/user/app/models" stackoverflow-tagger   # http://localhost:7860
+```
 
 ## Tests
 

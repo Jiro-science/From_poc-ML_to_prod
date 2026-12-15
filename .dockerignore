@@ -1,0 +1,10 @@
+.venv
+.git
+models
+data
+tests
+leçon
+*.jpeg
+*.ipynb
+*.log
+**/__pycache__

@@ -39,6 +39,30 @@ CSS = f"""
 .muted {{color: #64748B; font-size: .9rem;}}
 .status {{display: inline-flex; align-items: center; gap: .45rem; font-size: .9rem; color: #166534;}}
 .status::before {{content: ""; width: .6rem; height: .6rem; border-radius: 50%; background: #22C55E;}}
+/* tabs */
+button[data-baseweb="tab"] p {{font-size: 1.02rem; font-weight: 600;}}
+/* large drop zone for the file upload */
+[data-testid="stFileUploaderDropzone"] {{min-height: 230px; border: 2px dashed #93C5FD; border-radius: 16px;
+        background: #F8FAFF; display: flex; flex-direction: column; justify-content: center; align-items: center;
+        gap: 1rem; text-align: center; transition: background .15s, border-color .15s;}}
+[data-testid="stFileUploaderDropzone"]:hover {{background: #EFF6FF; border-color: {ACCENT};}}
+[data-testid="stFileUploaderDropzoneInstructions"] {{flex-direction: column; align-items: center; gap: .4rem;}}
+[data-testid="stFileUploaderDropzoneInstructions"] svg {{width: 3rem; height: 3rem; color: {ACCENT};}}
+[data-testid="stFileUploaderDropzoneInstructions"] span {{font-size: 1.1rem; font-weight: 600;}}
+/* metric cards */
+[data-testid="stMetric"] {{background: white; border: 1px solid #E2E8F0; border-radius: 14px;
+        padding: .9rem 1.1rem; box-shadow: 0 1px 2px rgba(15, 23, 42, .04);}}
+[data-testid="stMetricValue"] {{color: #1E3A8A;}}
+/* model cards */
+.cards {{display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin: .6rem 0 1rem 0;}}
+.card {{border: 1px solid #E2E8F0; border-radius: 16px; padding: 1.2rem 1.4rem; background: white;}}
+.card.best {{border: 2px solid {ACCENT}; box-shadow: 0 4px 14px rgba(37, 99, 235, .12);}}
+.card h3 {{margin: 0 0 .2rem 0; padding: 0; font-size: 1.15rem;}}
+.card .what {{color: #475569; margin: 0 0 .9rem 0; font-size: .95rem;}}
+.card .big {{font-size: 2.4rem; font-weight: 700; color: #1E3A8A; line-height: 1;}}
+.card .label {{color: #64748B; font-size: .85rem;}}
+.badge {{display: inline-block; background: #DCFCE7; color: #166534; border-radius: 999px; padding: .1rem .6rem;
+        font-size: .8rem; font-weight: 600; margin-left: .4rem; vertical-align: middle;}}
 </style>
 """
 
@@ -155,7 +179,7 @@ with single:
 with batch:
     st.markdown("Déposez un fichier **.csv** avec une colonne `title`, ou un **.txt** avec un titre par ligne.")
     uploaded = st.file_uploader("Fichier", type=["csv", "txt"], label_visibility="collapsed")
-    if uploaded is not None and st.button("Analyser le fichier", type="primary"):
+    if uploaded is not None and st.button("Analyser le fichier", type="primary", width="stretch"):
         try:
             with st.spinner("Prédiction en cours…"):
                 result = call("POST", "/predict/batch", params={"model": model, "k": k},
@@ -175,44 +199,40 @@ with batch:
             c2.metric("Tags différents proposés", rows["tag n°1"].nunique())
             c3.metric("Confiance moyenne (tag n°1)", f"{rows['confiance'].mean():.0%}")
 
-            left, right = st.columns([2, 1], gap="large")
+            st.dataframe(rows, hide_index=True, width="stretch", column_config={
+                "titre": st.column_config.TextColumn("titre", width="large"),
+                "confiance": st.column_config.ProgressColumn("confiance", min_value=0.0, max_value=1.0,
+                                                             format="percent"),
+            })
+            left, right = st.columns([2, 1], gap="large", vertical_alignment="center")
             with left:
-                st.dataframe(rows, hide_index=True, width="stretch", column_config={
-                    "confiance": st.column_config.ProgressColumn("confiance", min_value=0.0, max_value=1.0,
-                                                                 format="percent"),
-                })
-                st.download_button("⬇️ Télécharger les résultats (CSV)", rows.to_csv(index=False).encode("utf-8"),
-                                   file_name="tags_suggeres.csv", mime="text/csv")
-            with right:
                 counts = rows["tag n°1"].value_counts().head(10).rename_axis("tag").reset_index(name="questions")
                 st.markdown("**Tags n°1 les plus fréquents**")
                 st.altair_chart(alt.Chart(counts).mark_bar(color=ACCENT, cornerRadiusEnd=4).encode(
-                    x=alt.X("questions:Q", title=None, axis=alt.Axis(tickMinStep=1)),
-                    y=alt.Y("tag:N", sort="-x", title=None),
+                    x=alt.X("questions:Q", title=None, axis=alt.Axis(tickMinStep=1, format="d")),
+                    y=alt.Y("tag:N", sort="-x", title=None, axis=alt.Axis(labelFont="monospace")),
                     tooltip=["tag", "questions"],
                 ).properties(height=30 * len(counts) + 10), width="stretch")
+            with right:
+                st.download_button("⬇️ Télécharger les résultats (CSV)", rows.to_csv(index=False).encode("utf-8"),
+                                   file_name="tags_suggeres.csv", mime="text/csv", type="primary", width="stretch")
 
 # --- About the models
 with about:
-    st.markdown(
-        "Deux approches, entraînées et évaluées sur les mêmes données (3 847 questions, split 70/15/15) :\n"
-        "- **TF-IDF + régression logistique** : le titre devient un vecteur de poids de mots et de morceaux de mots ; "
-        "une régression logistique par tag. Rapide et léger.\n"
-        "- **Transformer** : `all-mpnet-base-v2`, pré-entraîné à comparer le sens de phrases, ré-entraîné (fine-tuning) "
-        "sur nos titres avec une sortie par tag.\n\n"
-        "**Critère de succès** fixé avant l'expérimentation : le tag classé n°1 est correct pour au moins 70 % des "
-        "questions du jeu de test (*precision@1*).")
-    table = pd.DataFrame([
-        {"modèle": MODEL_LABELS.get(n, n),
-         "precision@1": m["metrics"].get("test_precision@1"),
-         "micro-F1": m["metrics"].get("test_micro_f1"),
-         "macro-F1": m["metrics"].get("test_macro_f1"),
-         "seuil": m["threshold"]}
-        for n, m in models.items()])
-    st.dataframe(table, hide_index=True, width="stretch", column_config={
-        "precision@1": st.column_config.NumberColumn(format="percent"),
-        "micro-F1": st.column_config.NumberColumn(format="%.3f"),
-        "macro-F1": st.column_config.NumberColumn(format="%.3f"),
-        "seuil": st.column_config.NumberColumn(format="%.2f"),
-    })
-    st.caption("Architecture : cette interface (Streamlit) → API REST (FastAPI) → modèles sauvegardés dans models/.")
+    descriptions = {"transformer": "MPNet pré-entraîné, ré-entraîné sur nos titres.",
+                    "tfidf": "Mots-clés pondérés + une régression par tag."}
+    p1s = {n: m["metrics"].get("test_precision@1") for n, m in models.items()}
+    best = max(p1s, key=lambda n: p1s[n] or 0)
+    cards = []
+    for name in options:
+        p1, f1 = p1s[name], models[name]["metrics"].get("test_micro_f1")
+        badge = '<span class="badge">objectif atteint</span>' if p1 and p1 >= 0.70 else ""
+        cards.append(
+            f'<div class="card{" best" if name == best else ""}">'
+            f'<h3>{html.escape(MODEL_LABELS.get(name, name))}{badge}</h3>'
+            f'<p class="what">{descriptions.get(name, "")}</p>'
+            f'<div class="big">{"—" if p1 is None else f"{p1:.0%}"}</div><div class="label">tag n°1 correct (test)</div>'
+            + (f'<div class="label" style="margin-top:.5rem">micro-F1 : {f1:.2f}</div>' if f1 is not None else "")
+            + "</div>")
+    st.markdown('<div class="cards">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+    st.caption("Objectif : tag n°1 correct pour ≥ 70 % des questions de test · 3 847 questions, 50 tags.")
