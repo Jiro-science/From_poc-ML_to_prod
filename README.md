@@ -170,4 +170,7 @@ et critère de succès du transformer en production (precision@1 ≥ 0,70).
 | Transformer all-mpnet-base-v2 (PyTorch) | 0.711 | 0.616 | 0.553 |
 | **Transformer compressé (transformer v2, en production)** | **0.716** | **0.608** | **0.549** |
 
-Critère de succès (precision@1 ≥ 0,70) : atteint par le transformer, et par sa version compressée en production.
+Critère de succès (precision@1 ≥ 0,70) : atteint par le transformer, et par sa version compressée en production,
+mais de justesse. Une autre exécution de la même recette (le notebook, sur GPU T4) donne 0,683 : sur 578 titres,
+l'incertitude est d'environ ±0,04 à 95 %. Le transformer est donc au niveau du seuil plutôt que nettement au-dessus.
+La conclusion du notebook détaille cette analyse et la proposition POC → production.
