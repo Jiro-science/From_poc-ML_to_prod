@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Trained models (weights are large; produced by src/train.py)
+models/
+*.log
