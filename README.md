@@ -40,7 +40,7 @@ src/api.py                                      API FastAPI (question unique + f
 src/ui.py                                       interface web Streamlit (appelle l'API)
 run.py                                          lance l'API + l'interface en local, sans Docker
 scripts/import_model.py                         transforme un modèle de n'importe quel format en version servable
-scripts/train_demo_model.py                     modèle de démonstration du déploiement dynamique
+scripts/add_simple_models.py                    entraîne et versionne des modèles simples (scikit-learn)
 scripts/upload_models.py                        teste les nouvelles versions puis les publie sur le Hub Hugging Face
 docker/api.Dockerfile, docker/ui.Dockerfile     une image par service
 docker-compose.yml                              les deux services en local, avec les limites de l'hébergement
