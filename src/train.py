@@ -11,7 +11,8 @@ Same data, split and threshold tuning as the POC notebook. Each version stores i
 import argparse
 from pathlib import Path
 
-from models import MODELS_DIR, next_version_dir, train_tfidf
+from models import MODELS_DIR, next_version_dir
+from tfidf import train_tfidf
 from transformer import TRANSFORMER_NAME, train_transformer
 from tagging import evaluate, load_posts, split
 

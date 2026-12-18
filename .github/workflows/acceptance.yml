@@ -1,0 +1,24 @@
+# Acceptance tests of the services deployed on Render: every day, and by hand after a deployment or a model release
+# (Actions > Acceptance > Run workflow).
+name: Acceptance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *"
+
+jobs:
+  render:
+    name: Deployed services (health, models, predictions, accuracy)
+    runs-on: ubuntu-latest
+    env:
+      API_URL: https://stackoverflow-tagger-api-5v5y.onrender.com
+      UI_URL: https://stackoverflow-tagger-ui.onrender.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # conftest.py imports the API, so its dependencies are needed too
+      - run: pip install -r requirements/api.txt -r requirements/ui.txt "pytest>=8"
+      - run: pytest -q --tb=short -m acceptance

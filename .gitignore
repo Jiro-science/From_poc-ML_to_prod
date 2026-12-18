@@ -224,4 +224,7 @@ __marimo__/
 
 # Trained models (weights are large; produced by src/train.py)
 models/
+# User feedback collected by the API
+feedback.jsonl
+demo_model.joblib
 *.log

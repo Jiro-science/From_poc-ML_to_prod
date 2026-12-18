@@ -52,9 +52,11 @@ class TransformerTagModel(TagModel):
     def load(cls, directory: Path, device=None) -> "TransformerTagModel":
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        meta = cls._read_meta(directory)
         model = AutoModelForSequenceClassification.from_pretrained(directory)
         tokenizer = AutoTokenizer.from_pretrained(directory)
+        if not (Path(directory) / "meta.json").exists():  # any Hugging Face classifier
+            return cls(model, tokenizer, list(model.config.id2label.values()), 0.5, device=device)
+        meta = cls._read_meta(directory)
         return cls(model, tokenizer, meta["tags"], meta["threshold"], device=device, **cls._meta_kwargs(meta))
 
 

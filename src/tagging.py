@@ -5,6 +5,8 @@ from sklearn.metrics import f1_score
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import MultiLabelBinarizer
 
+from models import binarize
+
 SEED = 42
 
 
@@ -33,13 +35,6 @@ def split(titles, Y, val_size=0.15, test_size=0.15):
         X_tmp, Y_tmp, test_size=val_size / (1 - test_size), random_state=SEED
     )
     return (X_train, Y_train), (X_val, Y_val), (X_test, Y_test)
-
-
-def binarize(scores: np.ndarray, threshold: float) -> np.ndarray:
-    """Tags whose score exceeds the threshold, always keeping at least the top-1 tag (a post has >= 1 tag)."""
-    pred = (scores >= threshold).astype(int)
-    pred[np.arange(len(scores)), scores.argmax(axis=1)] = 1
-    return pred
 
 
 def tune_threshold(Y_val: np.ndarray, scores_val: np.ndarray) -> float:

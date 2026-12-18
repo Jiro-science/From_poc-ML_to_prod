@@ -1,4 +1,5 @@
 """Web interface (Streamlit) on top of the tag API: it only calls the API, it never loads a model itself.
+Models, versions, cut-offs, metrics and examples all come from the API: a new version appears here by itself.
 
     python run.py                             # API + interface together
     streamlit run src/ui.py                   # interface only (the API must already run)
@@ -14,16 +15,8 @@ import pandas as pd
 import streamlit as st
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000").rstrip("/")
-# a large file is slow on a small CPU (free hosting: ~0.6 s per title with the transformer)
+# a large file can take minutes on the small CPU of a free hosting
 TIMEOUT = float(os.environ.get("API_TIMEOUT", "600"))
-MODEL_LABELS = {"transformer": "Transformer (MPNet fine-tuné)", "tfidf": "TF-IDF + régression logistique"}
-MODEL_SHORT = {"transformer": "Transformer", "tfidf": "TF-IDF"}
-EXAMPLES = [
-    "How to merge two dictionaries in Python?",
-    "jQuery click event not firing on dynamically added elements",
-    "How do I join two tables in SQL Server?",
-    "UITableView reload data not working on iPhone",
-]
 ACCENT = "#2563EB"
 
 CSS = f"""
@@ -74,7 +67,7 @@ def call(method: str, path: str, **kwargs) -> dict:
         response = httpx.request(method, f"{API_URL}{path}", timeout=TIMEOUT, **kwargs)
     except httpx.HTTPError:
         raise RuntimeError(f"L'API ne répond pas à {API_URL}. Est-elle lancée ? (`python run.py`)")
-    if response.status_code != 200:
+    if response.status_code not in (200, 201):
         is_json = "json" in response.headers.get("content-type", "")
         detail = response.json().get("detail", response.text) if is_json else response.text
         raise RuntimeError(f"Erreur {response.status_code} : {detail}")
@@ -104,41 +97,65 @@ def score_chart(top_k: list[dict], threshold: float) -> alt.LayerChart:
     return (bars + labels + rule).properties(height=36 * len(data) + 10).configure_view(stroke=None)
 
 
-def show_prediction(result: dict, threshold: float) -> None:
+def show_prediction(result: dict) -> None:
+    threshold = result["threshold"]
     st.markdown("**Tags suggérés**")
     st.markdown(chips(result["tags"]), unsafe_allow_html=True)
     st.markdown(f'<span class="muted">Version {html.escape(result["version"])} · scores des {len(result["top_k"])} '
-                f'meilleurs tags — au-dessus du seuil ({threshold:.0%}) le tag est suggéré.</span>',
+                f'meilleurs tags — au-dessus du seuil ({threshold:.0%}), le tag est suggéré.</span>',
                 unsafe_allow_html=True)
     st.altair_chart(score_chart(result["top_k"], threshold), width="stretch")
 
 
 def use_example(text: str) -> None:
-    st.session_state["title"] = text
-    st.session_state["run"] = True
+    st.session_state["title"] = st.session_state["asked"] = text
+
+
+def send_feedback(result: dict, useful: bool) -> None:
+    try:
+        call("POST", "/v1/feedback", json={
+            "title": result["title"], "model": result["model"], "version": result["version"], "useful": useful,
+            "suggested_tags": result["tags"], "correct_tags": st.session_state.get("correct_tags", [])})
+        st.session_state["feedback_message"] = "Merci, votre avis est enregistré."
+    except RuntimeError as e:
+        st.session_state["feedback_message"] = str(e)
+
+
+def refresh_models() -> None:
+    try:
+        changes = call("POST", "/v1/models/refresh")
+    except RuntimeError as e:
+        st.session_state["refresh_message"] = str(e)
+        return
+    parts = [f"{text} : {', '.join(changes[key])}" for key, text in
+             [("added", "ajoutées"), ("removed", "retirées"), ("rejected", "refusées par les tests")] if changes[key]]
+    if changes["sync"]["error"]:
+        parts.append("le registre de modèles est injoignable")
+    st.session_state["refresh_message"] = "Versions " + " · ".join(parts) if parts else "Aucune nouvelle version."
 
 
 st.set_page_config(page_title="Tags StackOverflow", page_icon="🏷️", layout="wide")
 st.markdown(CSS, unsafe_allow_html=True)
 st.markdown('<div class="hero"><h1>🏷️ Suggestion de tags StackOverflow</h1>'
-            "<p>Écrivez le titre d'une question : le modèle propose les tags les plus probables "
-            "parmi les 50 plus fréquents.</p></div>", unsafe_allow_html=True)
+            "<p>Écrivez le titre d'une question : le modèle propose les tags les plus probables.</p></div>", unsafe_allow_html=True)
 
 # --- Sidebar: API status and settings
 with st.sidebar:
     st.markdown("### ⚙️ Réglages")
     try:
-        health = call("GET", "/health")
+        catalog = call("GET", "/v1/models")
+        examples = call("GET", "/v1/examples")["examples"]
     except RuntimeError as e:
         st.error(str(e))
         st.stop()
-    models = health["models"]  # name -> {"production": version, "versions": {version: {metrics, threshold, ...}}}
+    definitions = catalog["definitions"]
+    models = catalog["models"]  # name -> {"production": version, "versions": {version: {metrics, threshold, ...}}}
     if not models:
         st.error("L'API ne sert aucun modèle : lancez `python src/train.py`.")
         st.stop()
     st.markdown('<span class="status">API connectée</span>', unsafe_allow_html=True)
-    options = sorted(models, key=lambda m: m != "transformer")  # same default as the API
-    model = st.radio("Modèle", options, format_func=lambda m: MODEL_LABELS.get(m, m))
+    options = sorted(models, key=lambda m: m != catalog["default"])  # the API's default first
+    model = st.radio("Modèle", options, format_func=lambda m: models[m]["label"])
 
     production = models[model]["production"]
     versions = list(models[model]["versions"])[::-1]  # newest first
@@ -149,65 +166,95 @@ with st.sidebar:
         return f"{v} — production{score}" if v == production else f"{v}{score}"
 
     version = st.selectbox("Version", versions, index=versions.index(production), format_func=version_label,
-                           key=f"version_{model}", help="La production est la meilleure version sur la validation. "
-                                                        "Les autres restent disponibles pour comparer.")
+                           key=f"version_{model}", help=definitions["production"])
     if version != production:
         st.info(f"Version de test : la production reste **{production}**.", icon="🧪")
+    tuned = models[model]["versions"][version]["threshold"]
+    threshold = st.slider("Seuil de décision (cut-off)", 0.0, 1.0, float(tuned), 0.01,
+                          key=f"threshold_{model}_{version}",
+                          help=definitions["threshold"])
+    st.caption(f"Seuil par défaut de {version} : {tuned:.2f}")
+    try:
+        effect = call("GET", f"/v1/models/{model}/cutoffs", params={"version": version})["rows"]
+    except RuntimeError:
+        effect = []
+    if effect:
+        row = min(effect, key=lambda e: abs(e["threshold"] - threshold))
+        st.caption(f"À ce seuil, sur la validation : **{row['precision']:.0%}** des tags suggérés sont justes "
+                   f"(précision) et **{row['recall']:.0%}** des vrais tags sont trouvés (rappel).")
     k = st.slider("Nombre de tags affichés", 1, 10, 5)
     metrics = models[model]["versions"][version]["metrics"]
     if "test_precision@1" in metrics:
         st.metric(f"Tag n°1 correct (test, {version})", f"{metrics['test_precision@1']:.0%}",
-                  help="precision@1 : part des questions du jeu de test dont le tag classé n°1 est un vrai tag.")
+                  help="precision@1 : " + definitions["precision@1"])
+    st.button("🔄 Chercher de nouvelles versions", on_click=refresh_models, width="stretch")
+    if message := st.session_state.pop("refresh_message", None):
+        st.caption(message)
     st.caption(f"API : {API_URL}")
-
-
-def chosen_version(name: str) -> str:
-    """The version picked in the sidebar for the selected model, production for the other one."""
-    return version if name == model else models[name]["production"]
 
 
 single, batch, about = st.tabs(["✏️ Une question", "📄 Un fichier de questions", "ℹ️ Les modèles"])
 
 # --- One question
 with single:
-    st.text_input("Titre de la question", key="title", placeholder=EXAMPLES[0])
+    st.text_input("Titre de la question", key="title", placeholder=examples[0])
     cols = st.columns([1.3, 1.3, 4])
     run = cols[0].button("Suggérer des tags", type="primary", width="stretch")
-    compare = cols[1].toggle("Comparer les 2 modèles", key="compare", disabled=len(models) < 2)
+    compare = cols[1].toggle("Comparer les modèles", key="compare", disabled=len(models) < 2)
     st.markdown('<span class="muted">Exemples :</span>', unsafe_allow_html=True)
-    example_cols = st.columns(len(EXAMPLES))
-    for col, example in zip(example_cols, EXAMPLES):
+    example_cols = st.columns(len(examples))
+    for col, example in zip(example_cols, examples):
         col.button(example, on_click=use_example, args=(example,), width="stretch")
 
-    if run or st.session_state.pop("run", False):
-        title = st.session_state.get("title", "").strip()
-        if not title:
+    if run:
+        st.session_state["asked"] = st.session_state.get("title", "").strip()
+        if not st.session_state["asked"]:
             st.warning("Écrivez un titre de question.")
+    # The question stays on screen: moving the cut-off or changing the version updates its tags at once.
+    if title := st.session_state.get("asked"):
+        st.markdown(f'<span class="muted">Question : {html.escape(title)}</span>', unsafe_allow_html=True)
+        chosen = {"model": model, "version": version, "threshold": threshold}
+        try:
+            if compare:  # the other models: production version, own cut-off
+                candidates = [chosen] + [{"model": m} for m in options if m != model][:3]
+                results = call("POST", "/v1/predict/compare", params={"k": k},
+                               json={"title": title, "candidates": candidates})["predictions"]
+            else:
+                results = [call("POST", "/v1/predict", json={"title": title}, params={**chosen, "k": k})]
+        except RuntimeError as e:
+            st.error(str(e))
         else:
-            shown = options if compare else [model]
-            columns = st.columns(len(shown), gap="large")
-            for col, name in zip(columns, shown):
+            for col, result in zip(st.columns(len(results), gap="large"), results):
                 with col:
                     if compare:
-                        st.markdown(f"#### {MODEL_SHORT.get(name, name)} · {chosen_version(name)}")
+                        st.markdown(f"#### {models[result['model']]['label']} · {result['version']}")
+                    show_prediction(result)
+            if not compare:
+                with st.expander("Ces tags sont-ils corrects ?"):
                     try:
-                        result = call("POST", "/predict", json={"title": title},
-                                      params={"model": name, "version": chosen_version(name), "k": k})
-                    except RuntimeError as e:
-                        st.error(str(e))
-                    else:
-                        show_prediction(result, models[name]["versions"][result["version"]]["threshold"])
+                        tags = call("GET", "/v1/tags", params={"model": model, "version": version})["tags"]
+                    except RuntimeError:
+                        tags = []
+                    st.multiselect("Les bons tags (facultatif)", sorted(tags), key="correct_tags", max_selections=10)
+                    yes, no, _ = st.columns([1, 1, 3])
+                    yes.button("👍 Oui", on_click=send_feedback, args=(results[0], True), width="stretch")
+                    no.button("👎 Non", on_click=send_feedback, args=(results[0], False), width="stretch")
+                if message := st.session_state.pop("feedback_message", None):
+                    st.caption(message)
 
 # --- A file of questions
 with batch:
-    st.markdown("Déposez un fichier **.csv** avec une colonne `title`, ou un **.txt** avec un titre par ligne.")
-    st.caption("Gros fichier : TF-IDF est bien plus rapide que le transformer (en ligne, 300 titres en ~1 s "
-               "contre ~3 min). Choisissez le modèle dans la barre latérale.")
-    uploaded = st.file_uploader("Fichier", type=["csv", "txt"], label_visibility="collapsed")
+    st.markdown(definitions["file"])
+    speeds = [f"{models[m]['label']} ≈ {ms:.0f} ms par titre" for m in options
+              if (ms := models[m]["versions"][models[m]["production"]]["ms_per_title"]) is not None]
+    if speeds:
+        st.caption("Vitesse mesurée par l'API : " + " · ".join(speeds))
+    uploaded = st.file_uploader("Fichier", type=catalog["file_types"], label_visibility="collapsed")
     if uploaded is not None and st.button("Analyser le fichier", type="primary", width="stretch"):
         try:
             with st.spinner("Prédiction en cours…"):
-                result = call("POST", "/predict/batch", params={"model": model, "version": version, "k": k},
+                result = call("POST", "/v1/predict/batch",
+                              params={"model": model, "version": version, "threshold": threshold, "k": k},
                               files={"file": (uploaded.name, uploaded.getvalue())})
         except RuntimeError as e:
             st.error(str(e))
@@ -220,7 +267,7 @@ with batch:
                 "confiance": [p["top_k"][0]["score"] for p in predictions],
             })
             c1, c2, c3 = st.columns(3)
-            c1.metric(f"Questions analysées ({MODEL_SHORT.get(model, model)} {result['version']})", result["count"])
+            c1.metric(f"Questions analysées ({model} {result['version']})", result["count"])
             c2.metric("Tags différents proposés", rows["tag n°1"].nunique())
             c3.metric("Confiance moyenne (tag n°1)", f"{rows['confiance'].mean():.0%}")
 
@@ -244,31 +291,32 @@ with batch:
 
 # --- About the models
 with about:
-    summaries = {"transformer": "MPNet pré-entraîné, ré-entraîné sur nos titres, compressé pour la production.",
-                 "tfidf": "Mots-clés pondérés + une régression par tag."}
+    criterion = call("GET", "/v1/metrics")["success_criterion"]["minimum"]
     prod = {n: models[n]["versions"][models[n]["production"]] for n in options}
     p1s = {n: prod[n]["metrics"].get("test_precision@1") for n in options}
     best = max(p1s, key=lambda n: p1s[n] or 0)
     cards = []
     for name in options:
         p1, f1 = p1s[name], prod[name]["metrics"].get("test_micro_f1")
-        badge = '<span class="badge">objectif atteint</span>' if p1 and p1 >= 0.70 else ""
+        badge = '<span class="badge">objectif atteint</span>' if p1 and p1 >= criterion else ""
         cards.append(
             f'<div class="card{" best" if name == best else ""}">'
-            f'<h3>{html.escape(MODEL_LABELS.get(name, name))}{badge}</h3>'
-            f'<p class="what">{summaries.get(name, "")}</p>'
+            f'<h3>{html.escape(models[name]["label"])}{badge}</h3>'
+            f'<p class="what">{html.escape(models[name]["summary"])}</p>'
             f'<div class="big">{"—" if p1 is None else f"{p1:.0%}"}</div><div class="label">tag n°1 correct (test)</div>'
             + (f'<div class="label" style="margin-top:.5rem">micro-F1 : {f1:.2f}</div>' if f1 is not None else "")
             + f'<div class="label">en production : {html.escape(models[name]["production"])}</div>'
             + "</div>")
     st.markdown('<div class="cards">' + "".join(cards) + "</div>", unsafe_allow_html=True)
-    st.caption("Objectif : tag n°1 correct pour ≥ 70 % des questions de test · 3 847 questions, 50 tags.")
+    st.caption(f"Objectif : tag n°1 correct pour ≥ {criterion:.0%} des questions de test · "
+               f"{max(p['n_tags'] for p in prod.values())} tags.")
 
     st.markdown("#### Versions")
     history = pd.DataFrame([
-        {"modèle": MODEL_SHORT.get(name, name), "version": v,
+        {"modèle": name, "version": v,
          "statut": "✅ production" if v == models[name]["production"] else "",
-         "description": meta.get("description", ""), "créée le": meta.get("created"),
+         "tests techniques": "✅ réussis" if meta["tests"] == "passed" else "au premier chargement",
+         "seuil": meta["threshold"], "description": meta.get("description", ""), "créée le": meta.get("created"),
          "validation P@1": meta["metrics"].get("val_precision@1"),
          "test P@1": meta["metrics"].get("test_precision@1"),
          "micro-F1 (test)": meta["metrics"].get("test_micro_f1")}
@@ -279,6 +327,19 @@ with about:
         "test P@1": st.column_config.NumberColumn(format="percent"),
         "micro-F1 (test)": st.column_config.NumberColumn(format="%.3f"),
     })
-    st.caption("La production est la meilleure version sur la **validation** : une nouvelle version n'y passe que si "
-               "elle fait mieux (le test sert seulement à mesurer). Les autres versions restent utilisables pour "
-               "comparer : barre latérale, ou `?version=v1` dans l'API.")
+    st.caption(definitions["production"])
+
+    st.markdown("#### Suivi en production")
+    try:
+        follow = call("GET", "/v1/monitoring")
+    except RuntimeError as e:
+        st.error(str(e))
+    else:
+        memory, single_route = follow["memory"], follow["routes"].get("/v1/predict")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Prédictions demandées", follow["requests"])
+        c2.metric("Erreurs", follow["errors"])
+        c3.metric("Réponse (médiane)", f"{single_route['p50_ms']:.0f} ms" if single_route else "—")
+        c4.metric("Mémoire", f"{memory['used_mb']:.0f} Mo" if memory["used_mb"] is not None else "—",
+                  help="" if memory["limit_mb"] is None else f"Limite : {memory['limit_mb']:.0f} Mo")
+        st.caption(f"Depuis le dernier démarrage de l'API, il y a {follow['uptime_s'] // 60} min.")

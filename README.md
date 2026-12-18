@@ -5,6 +5,25 @@ Deux approches comparées sur le même protocole : **TF-IDF + régression logist
 (`sentence-transformers/all-mpnet-base-v2`), **versionnées**, servies par une **API FastAPI** et une
 **interface Streamlit**, déployées comme **deux micro-services Docker**.
 
+## Workflow + stack
+
+```mermaid
+flowchart TD
+    M["Models<br/>train.py, compress.py<br/>scikit-learn, PyTorch, ONNX"] -->|"nouvelle version v(N+1)"| T{"Tests automatiques<br/>inférence + précision"}
+    T -->|échec| X["Rien n'est publié"]
+    T -->|réussite| S["Saved models<br/>Hugging Face Hub"]
+    S -->|"toutes les 5 min : téléchargée, testée, servie"| A["API<br/>FastAPI + Docker, sur Render"]
+    A -->|"/v1 : modèles, versions, seuils, métriques, prédictions"| F["Frontend<br/>Streamlit + Docker, sur Render"]
+    A -.-> R["Acceptance on Render<br/>GitHub Actions, chaque jour"]
+    F -.-> R
+```
+
+| Règle | Comment elle est respectée |
+|---|---|
+| Peu de code sur Render | API : 3 fichiers, front : 1 fichier ; ni entraînement ni données |
+| Aucune info du front hors API | `ui.py` lit tout dans `/v1` ; un test refuse tout nom de modèle ou score écrit en dur |
+| Nouveau modèle sans modifier l'API ni Streamlit | synchronisation avec le Hub, voir *Déployer un nouveau modèle* |
+
 ## Structure
 
 ```
@@ -15,10 +34,14 @@ src/models.py                                   modèles servis (TF-IDF, transfo
 src/transformer.py                              transformer complet (PyTorch) : fine-tuning, checkpoints
 src/train.py                                    entraîne : chaque exécution crée une nouvelle version
 src/compress.py                                 compresse le transformer pour la production (nouvelle version ONNX)
+src/checks.py, src/quality.py                   tests techniques d'une version : inférence, précision
+src/tfidf.py                                    entraînement du TF-IDF
 src/api.py                                      API FastAPI (question unique + fichier, choix de la version)
 src/ui.py                                       interface web Streamlit (appelle l'API)
 run.py                                          lance l'API + l'interface en local, sans Docker
-scripts/upload_models.py                        publie models/ sur le Hub Hugging Face
+scripts/import_model.py                         transforme un modèle de n'importe quel format en version servable
+scripts/train_demo_model.py                     modèle de démonstration du déploiement dynamique
+scripts/upload_models.py                        teste les nouvelles versions puis les publie sur le Hub Hugging Face
 docker/api.Dockerfile, docker/ui.Dockerfile     une image par service
 docker-compose.yml                              les deux services en local, avec les limites de l'hébergement
 render.yaml                                     déploiement sur Render (Blueprint)
@@ -54,6 +77,10 @@ models/checkpoints/transformer/       checkpoint PyTorch du fine-tuning (meilleu
 - Chaque entraînement ou compression crée une **nouvelle version** : rien n'est écrasé.
 - **Production** = la version la plus performante **sur la validation** (precision@1 ; à égalité, la plus récente).
   Une nouvelle version ne passe en production que si elle fait mieux ; le test sert seulement à mesurer.
+- **Ajout dynamique** : l'API en ligne cherche les nouvelles versions sur le Hub toutes les 5 min (`SYNC_INTERVAL`)
+  ou sur demande (`POST /v1/models/refresh`, bouton de l'interface). Chacune est téléchargée, **testée**, puis servie
+  ou refusée, sans nouveau build ni redémarrage. Retirer une version du Hub la retire de l'API (rollback).
+  Un nouveau modèle (`models/<nom>/v1/`, format TF-IDF/joblib ou ONNX) apparaît de la même façon.
 - Les autres versions restent **utilisables pour comparer** : `?version=v1` dans l'API, menu *Version* dans l'interface.
   Elles sont chargées à la demande (une seule à la fois en plus de la production, pour tenir dans 512 Mo).
 
@@ -63,6 +90,40 @@ models/checkpoints/transformer/       checkpoint PyTorch du fine-tuning (meilleu
 | tfidf v2 | TF-IDF mots seuls (plus léger) | 0.605 | 0.604 | 0.518 | |
 | transformer v1 | MPNet compressé, tout en int8 | 0.683 | 0.690 | 0.596 | |
 | transformer v2 | MPNet compressé, int8 sauf 12 couches | 0.707 | 0.716 | 0.608 | **production** |
+
+### Déployer un nouveau modèle, sans modifier l'API ni Streamlit
+
+1. Importer le modèle : le script reconnaît le format, règle le seuil sur la validation, mesure les métriques et
+   crée `models/<nom>/v<N>/`.
+   ```bash
+   python scripts/import_model.py chemin/du/modele --name mon-modele --label "Mon modèle"
+   ```
+2. Publier : `python scripts/upload_models.py <repo> --api <url>` (tests, publication, prise en compte par l'API).
+
+| Format du modèle | Traitement |
+|---|---|
+| scikit-learn : `.joblib`, `.pkl`, `.pickle` | servi directement (`predict_proba` ou `decision_function`) |
+| ONNX : `.onnx`, avec `tokenizer.json` s'il lit des tokens | servi directement |
+| PyTorch / Hugging Face : dossier avec `config.json` | converti automatiquement en ONNX int8 |
+| TensorFlow/Keras, XGBoost, LightGBM… | à exporter en ONNX avec leur outil (`tf2onnx`, `onnxmltools`), puis importer |
+| tout autre format | dossier avec un adaptateur `model.py` : `load(dossier)` renvoie une fonction titres → scores |
+
+Limites en ligne (512 Mo de RAM) : 400 Mo de poids par modèle, et seules les librairies de `requirements/api.txt` sont
+disponibles, y compris pour un `model.py`. La publication refuse un modèle qui ne les respecte pas. Un `.pkl` ou un
+`model.py` exécute du code dans l'API : ne publier que des modèles de confiance.
+
+**Démonstration en direct** (un troisième modèle, sans toucher au code de l'API ni du front) :
+
+```bash
+python scripts/train_demo_model.py                 # entraîne demo_model.joblib en quelques secondes
+python scripts/import_model.py demo_model.joblib --name naive-bayes --label "Naive Bayes" --summary "Modèle de démonstration."
+python scripts/upload_models.py Jiro-science/stackoverflow-tagger --api https://stackoverflow-tagger-api-5v5y.onrender.com
+```
+
+Pour le retirer : supprimer `models/naive-bayes/`, puis relancer la dernière commande.
+
+L'API n'embarque que trois fichiers (`api.py`, `models.py`, `checks.py`) et le front un seul (`ui.py`), qui n'affiche
+que des informations fournies par l'API.
 
 ### Compression pour la production
 
@@ -88,19 +149,30 @@ Documentation interactive : http://127.0.0.1:8000/docs
 
 | Route | Entrée | Sortie |
 |---|---|---|
-| `GET /health` | — | chaque modèle : version en production, toutes les versions (métriques, chargée ou non) |
-| `POST /predict` | JSON `{"title": "..."}` | tags suggérés + `top_k` scores, modèle et version utilisés |
-| `POST /predict/batch` | fichier `.csv` (colonne `title`) ou `.txt` (un titre par ligne) | une prédiction par titre |
+| `GET /health` | — | état du service, modèles servis, synchronisation, versions refusées |
+| `POST /v1/predict` | JSON `{"title": "..."}` | tags suggérés + `top_k` scores, modèle, version et seuil utilisés |
+| `POST /v1/predict/compare` | `title` + `candidates` facultatifs (modèle, version, seuil) | une prédiction par candidat |
+| `GET /v1/models`, `GET /v1/models/{name}` | — | modèles et versions disponibles ; fiche d'un modèle |
+| `POST /v1/models/refresh` | — | cherche, teste et ajoute les nouvelles versions |
+| `GET /v1/models/{name}/cutoffs` | — | précision et rappel pour chaque seuil (validation) |
+| `GET /v1/monitoring` | — | prédictions servies, erreurs, temps de réponse, mémoire |
+| `GET /v1/metrics` | — | métriques et avis reçus, par version |
+| `GET /v1/tags`, `GET /v1/examples` | — | tags connus du modèle ; titres d'exemple |
+| `POST /v1/feedback` | avis sur une prédiction | 201 (fichier `feedback.jsonl` + logs) |
+| `POST /v1/predict/batch` | fichier `.csv` (colonne `title`) ou `.txt` (un titre par ligne) | une prédiction par titre |
 
-Paramètres de requête communs : `model` (`transformer` par défaut, sinon `tfidf`), `version` (la production par défaut)
-et `k` (nombre de tags scorés, 3 par défaut).
+Paramètres communs : `model` (par défaut le meilleur sur la validation), `version` (la production par défaut),
+`threshold` (**cut-off** entre 0 et 1, par défaut celui réglé sur la validation) et `k` (nombre de tags scorés, 3 par
+défaut). Le meilleur tag est toujours gardé. `/predict` et `/predict/batch` répondent encore (anciens clients).
+
+Sur l'offre gratuite de Render, le disque est effacé à chaque redémarrage : les avis n'y survivent que dans les logs.
 
 ```bash
-curl -X POST localhost:8000/predict -H "Content-Type: application/json" \
+curl -X POST localhost:8000/v1/predict -H "Content-Type: application/json" \
      -d '{"title": "How to merge two dictionaries in Python?"}'
-curl -X POST "localhost:8000/predict?model=transformer&version=v1" -H "Content-Type: application/json" \
+curl -X POST "localhost:8000/v1/predict?model=transformer&version=v1&threshold=0.4" -H "Content-Type: application/json" \
      -d '{"title": "How to merge two dictionaries in Python?"}'
-curl -X POST "localhost:8000/predict/batch?model=tfidf&k=2" -F "file=@data/sample_questions.csv"
+curl -X POST "localhost:8000/v1/predict/batch?model=tfidf&k=2" -F "file=@data/sample_questions.csv"
 ```
 
 ## 3. Interface web (Streamlit)
@@ -111,8 +183,9 @@ L'interface n'appelle que l'API (elle ne charge aucun modèle) : lancer d'abord 
 streamlit run src/ui.py          # http://localhost:8501
 ```
 
-- barre latérale : modèle, **version** (la production par défaut), nombre de tags ;
-- onglet **Une question** : tags suggérés + scores des k meilleurs tags, comparaison des deux modèles ;
+- barre latérale : modèle, **version** (la production par défaut), **seuil de décision**, nombre de tags,
+  recherche de nouvelles versions ;
+- onglet **Une question** : tags suggérés + scores des k meilleurs tags, comparaison des modèles, avis ;
 - onglet **Un fichier de questions** : `.csv` (colonne `title`) ou `.txt`, résultats téléchargeables en CSV
   (exemple : `data/sample_questions.csv`) ;
 - onglet **Les modèles** : scores des versions en production et historique de toutes les versions.
@@ -129,13 +202,13 @@ Les deux en une commande, sans Docker : `python run.py` (Ctrl+C arrête les deux
 | Interface | `docker/ui.Dockerfile` | Streamlit seul (~55 Mo de RAM), appelle l'API à l'adresse `API_URL` |
 
 Les modèles ne sont pas dans git : ils sont publiés sur le Hub Hugging Face et l'image de l'API les télécharge
-à la construction (`MODEL_REPO`, par défaut `Jiro-science/stackoverflow-tagger` ; seuls `tfidf/v*` et
-`transformer/v*` sont téléchargés, pas le checkpoint PyTorch).
+à la construction, puis pendant qu'elle tourne (`MODEL_REPO`, par défaut `Jiro-science/stackoverflow-tagger` ; seuls
+les dossiers `<modèle>/v<N>` sont téléchargés, pas le checkpoint PyTorch).
 
-1. Publier les modèles (token Hugging Face avec droit *write*) :
+1. Tester et publier les modèles (rien n'est publié si une nouvelle version échoue ; token Hugging Face avec droit *write*) :
    ```bash
    hf auth login
-   python scripts/upload_models.py Jiro-science/stackoverflow-tagger
+   python scripts/upload_models.py Jiro-science/stackoverflow-tagger --api https://stackoverflow-tagger-api-5v5y.onrender.com
    ```
 2. Sur render.com : *New → Blueprint*, choisir ce dépôt GitHub. `render.yaml` crée les deux services (offre gratuite)
    et donne à l'interface l'adresse publique de l'API.
@@ -155,6 +228,19 @@ Pourquoi pas Hugging Face Spaces : les Spaces Docker demandent désormais un abo
 
 ```bash
 pytest -q
+```
+
+| Étape | Tests automatiques | Quand |
+|---|---|---|
+| Modèles (précision) | `test_saved_models.py` : precision@1 recalculée et comparée à `meta.json`, critère ≥ 0,70 | CI, et avant publication |
+| Inférence | `checks.smoke_test` : forme et validité des scores | à chaque chargement par l'API, CI |
+| Fonctions (tests unitaires) | `test_unit.py` : seuil, métriques, split, lecture de fichiers, avis, téléchargement | CI |
+| API et interface | `test_api.py`, `test_dynamic_models.py`, `test_ui.py` | CI |
+| Image Docker | recette sur l'image réelle, limitée à 512 Mo | CI |
+| Services en ligne | `test_acceptance.py` : `/health`, versions = celles du Hub, prédictions, seuil | chaque jour et à la demande |
+
+```bash
+API_URL=https://stackoverflow-tagger-api-5v5y.onrender.com pytest -m acceptance      # recette sur Render
 ```
 
 API (routes, erreurs, fichiers, versions), registre (production = meilleure version sur la validation, nouvelles
