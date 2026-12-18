@@ -12,6 +12,7 @@ The repository becomes an exact copy of models/ (files that no longer exist loca
 """
 import argparse
 import json
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from checks import CheckFailed, require, smoke_test  # noqa: E402
 from models import MODELS_DIR, load_model  # noqa: E402
-from quality import quality_test, write_cutoffs  # noqa: E402
+from quality import MEASURES, quality_test, write_measures  # noqa: E402
 from tagging import load_posts, split  # noqa: E402
 
 
@@ -51,8 +52,7 @@ def test_versions(directories: list[Path]) -> bool:
             model = load_model(directory)
             smoke_test(model)
             print(f"PASSED {label}: {quality_test(model, validation, test, tags)}", flush=True)
-            if not (directory / "cutoffs.json").exists():
-                write_cutoffs(directory, model, validation, tags)
+            write_measures(directory, model, validation, tags)
         except Exception as e:
             passed = False
             print(f"FAILED {label}: {e if isinstance(e, CheckFailed) else repr(e)}", flush=True)
@@ -73,7 +73,7 @@ def main():
     api = HfApi()
     published = set(api.list_repo_files(args.repo)) if api.repo_exists(args.repo) else set()
     is_new = lambda d: f"{d.parent.name}/{d.name}/meta.json" not in published
-    to_test = [d for d in local if args.test_all or is_new(d) or not (d / "cutoffs.json").exists()]
+    to_test = [d for d in local if args.test_all or is_new(d) or not all((d / m).exists() for m in MEASURES)]
     print(f"{len(local)} versions, {len(to_test)} to test")
     sys.meta_path.insert(0, LikeOnline())
     if to_test and not test_versions(to_test):
@@ -87,7 +87,8 @@ def main():
                       commit_message="Sync model versions")
     print(f"Done: https://huggingface.co/{args.repo}")
     if args.api:
-        request = urllib.request.Request(f"{args.api.rstrip('/')}/v1/models/refresh", method="POST")
+        request = urllib.request.Request(f"{args.api.rstrip('/')}/v1/models/refresh", method="POST",
+                                         headers={"X-API-Key": os.environ.get("ADMIN_KEY", "")})
         with urllib.request.urlopen(request, timeout=600) as response:
             print("API:", json.load(response))
 

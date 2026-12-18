@@ -50,8 +50,22 @@ def cutoff_table(Y: np.ndarray, scores: np.ndarray) -> list[dict]:
     return rows
 
 
-def write_cutoffs(directory, model, validation, tags: list[str]) -> None:
-    """cutoffs.json, next to the weights: what the interface shows when the user moves the cut-off."""
+def drift_reference(scores: np.ndarray) -> dict:
+    """Distribution of the best score on validation, in at most 10 bands: production is compared with it."""
+    best = scores.max(axis=1)
+    edges = np.unique(np.round(np.quantile(best, np.arange(1, 10) / 10), 4))
+    counts = np.bincount(np.searchsorted(edges, best, side="right"), minlength=len(edges) + 1)
+    return {"measured_on": "validation", "edges": edges.tolist(), "expected": (counts / counts.sum()).round(4).tolist()}
+
+
+MEASURES = ("cutoffs.json", "reference.json")
+
+
+def write_measures(directory, model, validation, tags: list[str]) -> None:
+    """Next to the weights: the effect of each cut-off (interface) and the reference for drift (monitoring)."""
     titles, Y = validation
-    rows = cutoff_table(align(Y, tags, model.tags), model.scores([str(t) for t in titles]))
-    (directory / "cutoffs.json").write_text(json.dumps({"measured_on": "validation", "rows": rows}), encoding="utf-8")
+    scores = model.scores([str(t) for t in titles])
+    cutoffs = {"measured_on": "validation", "rows": cutoff_table(align(Y, tags, model.tags), scores)}
+    for file, content in zip(MEASURES, (cutoffs, drift_reference(scores))):
+        if not (directory / file).exists():
+            (directory / file).write_text(json.dumps(content), encoding="utf-8")

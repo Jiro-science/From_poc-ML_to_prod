@@ -482,9 +482,15 @@ class ModelRegistry:
 
     # --- descriptions
 
+    def _measure(self, name: str, version: str | None, file: str) -> dict | None:
+        path = self.dir / name / self.resolve(name, version) / file
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
     def cutoffs(self, name: str, version: str | None = None) -> dict:
-        path = self.dir / name / self.resolve(name, version) / "cutoffs.json"
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"measured_on": None, "rows": []}
+        return self._measure(name, version, "cutoffs.json") or {"measured_on": None, "rows": []}
+
+    def drift_reference(self, name: str, version: str | None = None) -> dict | None:
+        return self._measure(name, version, "reference.json")
 
     def describe(self) -> dict:
         """Every model: display name, production version, and all versions with metrics, cut-off and tests."""

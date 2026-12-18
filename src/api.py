@@ -9,19 +9,24 @@ for one request, without changing production.
 """
 from __future__ import annotations
 
+import base64
+import hmac
 import io
 import json
 import logging
 import os
 import threading
 import time
+import urllib.request
+import uuid
 from collections import Counter, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from checks import CheckFailed
@@ -30,6 +35,8 @@ from models import SELECTION_METRIC, SUCCESS_CRITERION, ModelRegistry, TagModel,
 log = logging.getLogger("uvicorn.error")
 MAX_BATCH = 5000
 FILE_TYPES = ["csv", "txt"]
+MIN_DRIFT_TITLES = 100  # below, the distribution of the scores means nothing
+DRIFT_ALERT = 0.25  # usual reading of the PSI: above 0.25, the distribution has clearly changed
 # Shown by the interface, which holds no information of its own.
 DEFINITIONS = {
     "precision@1": "Part des questions dont le tag classé n°1 est un vrai tag.",
@@ -39,10 +46,14 @@ DEFINITIONS = {
                  "réglée sur la validation.",
     "production": "La production est la meilleure version sur la validation : une nouvelle version n'y passe que si "
                   "elle fait mieux (le test sert seulement à mesurer). Les autres restent utilisables pour comparer.",
+    "drift": f"Dérive : les scores des titres reçus sont comparés à ceux de la validation (indice PSI, à partir de "
+             f"{MIN_DRIFT_TITLES} titres). À partir de {DRIFT_ALERT}, les questions ne ressemblent plus à celles qui ont "
+             "servi à régler le modèle.",
     "file": f"Un .csv avec une colonne title, ou un .txt avec un titre par ligne ({MAX_BATCH} titres maximum).",
 }
 MAX_FEEDBACK_BYTES = 10 * 2**20
 FEEDBACK_PATH = Path(os.environ.get("FEEDBACK_PATH", Path(__file__).resolve().parents[1] / "feedback.jsonl"))
+FEEDBACK_SYNC_SECONDS = 30
 VERSION_PATTERN = r"^v\d+$"
 EXAMPLES = [
     "How to merge two dictionaries in Python?",
@@ -110,11 +121,47 @@ class FeedbackIn(Question):
     correct_tags: list[str] = Field(default=[], max_length=10, description="The right tags, if the user gives them")
 
 
-class FeedbackStore:
-    """One JSON line per feedback. Also logged: the disk of a free Render service is erased at each restart."""
+class FeedbackDataset:
+    """Keeps the feedback in a (private) Hugging Face dataset: one new file per upload, nothing is rewritten.
 
-    def __init__(self, path: Path):
+    Standard library only, like the model synchronisation in models.py (memory).
+    """
+
+    def __init__(self, repo: str, token: str):
+        self.repo, self.token = repo, token
+
+    def _open(self, url: str, data: bytes | None = None):
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/x-ndjson"}
+        return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=30)
+
+    def read(self) -> list[dict]:
+        with self._open(f"https://huggingface.co/api/datasets/{self.repo}") as response:
+            files = [f["rfilename"] for f in json.load(response)["siblings"] if f["rfilename"].startswith("feedback/")]
+        entries = []
+        for file in files:
+            with self._open(f"https://huggingface.co/datasets/{self.repo}/resolve/main/{file}") as response:
+                entries += [json.loads(line) for line in response.read().decode("utf-8").splitlines()]
+        return entries
+
+    def write(self, entries: list[dict]) -> None:
+        content = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries).encode("utf-8")
+        name = f"feedback/{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}.jsonl"
+        lines = [{"key": "header", "value": {"summary": f"{len(entries)} feedback"}},
+                 {"key": "file", "value": {"path": name, "encoding": "base64",
+                                           "content": base64.b64encode(content).decode()}}]
+        self._open(f"https://huggingface.co/api/datasets/{self.repo}/commit/main",
+                   "\n".join(map(json.dumps, lines)).encode()).close()
+
+
+class FeedbackStore:
+    """One JSON line per feedback. The disk of a free Render service is erased at each restart, so the feedback is
+    also sent to a dataset if there is one (`sync`, called in the background), and logged."""
+
+    def __init__(self, path: Path, dataset: FeedbackDataset | None = None):
         self.path = Path(path)
+        self.dataset = dataset
+        self._pending: list[dict] = []
+        self._restored = dataset is None
         self._lock = threading.Lock()
         self.counts: Counter = Counter()
         if self.path.exists():
@@ -132,7 +179,29 @@ class FeedbackStore:
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")
             self._count(entry)
+            if self.dataset:
+                self._pending.append(entry)
         log.info("feedback %s", line)
+
+    def sync(self) -> None:
+        """Count the feedback of the previous runs (once), then send the new one. A failure is tried again later."""
+        if not self.dataset:
+            return
+        try:
+            if not self._restored:
+                previous = self.dataset.read()
+                with self._lock:
+                    for entry in previous:
+                        self._count(entry)
+                    self._restored = True
+            with self._lock:
+                batch = list(self._pending)
+            if batch:
+                self.dataset.write(batch)
+                with self._lock:
+                    del self._pending[:len(batch)]
+        except Exception as e:  # never with the request, which would hold the token
+            log.warning("feedback not synchronised: %s", type(e).__name__)
 
     def summary(self, model: str, version: str) -> dict:
         useful = self.counts[(model, version, True)]
@@ -148,12 +217,37 @@ class Monitor:
         self.requests: Counter = Counter()
         self.errors: Counter = Counter()
         self.latencies: dict[str, deque] = {}  # route -> last 500 response times, in ms
+        self.best_scores: dict[tuple[str, str], deque] = {}  # version -> best scores of the last 500 titles
 
     def record(self, route: str, status: int, ms: float) -> None:
         self.requests[route] += 1
         if status >= 500:
             self.errors[route] += 1
         self.latencies.setdefault(route, deque(maxlen=500)).append(ms)
+
+    def record_scores(self, model: str, version: str, results: list[dict]) -> None:
+        self.best_scores.setdefault((model, version), deque(maxlen=500)).extend(
+            r["top_k"][0]["score"] for r in results)
+
+    def drift(self, reference_of) -> list[dict]:
+        """Population stability index (PSI) of the best scores, production against validation, per version."""
+        report = []
+        for (model, version), scores in list(self.best_scores.items()):
+            try:
+                reference = reference_of(model, version)
+            except KeyError:  # version removed since
+                continue
+            entry = {"model": model, "version": version, "titles": len(scores), "psi": None, "status": "not_enough_data"}
+            if reference is None:
+                entry["status"] = "no_reference"
+            elif len(scores) >= MIN_DRIFT_TITLES:
+                bands = np.searchsorted(reference["edges"], list(scores), side="right")
+                actual = np.bincount(bands, minlength=len(reference["expected"])) / len(bands)
+                actual, expected = np.clip(actual, 1e-3, None), np.clip(reference["expected"], 1e-3, None)
+                entry["psi"] = round(float(((actual - expected) * np.log(actual / expected)).sum()), 3)
+                entry["status"] = "alert" if entry["psi"] >= DRIFT_ALERT else "ok"
+            report.append(entry)
+        return report
 
     @staticmethod
     def memory() -> dict:
@@ -172,6 +266,27 @@ class Monitor:
                                    "p50_ms": round(float(np.percentile(times, 50)), 1),
                                    "p95_ms": round(float(np.percentile(times, 95)), 1)}
                            for route, times in sorted(self.latencies.items())}}
+
+
+class RateLimiter:
+    """At most `limit` requests per minute and per client address (0: no limit)."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.calls: dict[str, deque] = {}
+
+    def allow(self, client: str, now: float) -> bool:
+        if not self.limit:
+            return True
+        if len(self.calls) > 10_000:  # forget the clients that left
+            self.calls = {c: times for c, times in self.calls.items() if times[-1] > now - 60}
+        times = self.calls.setdefault(client, deque())
+        while times and times[0] <= now - 60:
+            times.popleft()
+        if len(times) >= self.limit:
+            return False
+        times.append(now)
+        return True
 
 
 def read_titles(filename: str, content: bytes) -> list[str]:
@@ -202,15 +317,21 @@ def read_titles(filename: str, content: bytes) -> list[str]:
 
 
 def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None = None,
-               sync_interval: float | None = None) -> FastAPI:
+               sync_interval: float | None = None, rate_limit: int | None = None,
+               admin_key: str | None = None, feedback_dataset: FeedbackDataset | None = None) -> FastAPI:
     """The tests inject `registry` (no background refresh then); by default models/ and the MODEL_REPO Hub repo."""
     if sync_interval is None:
         sync_interval = float(os.environ.get("SYNC_INTERVAL", "300")) if registry is None else 0
 
+    admin_key = os.environ.get("ADMIN_KEY", "") if admin_key is None else admin_key
+    limiter = RateLimiter(int(os.environ.get("RATE_LIMIT", "300")) if rate_limit is None else rate_limit)
+    if feedback_dataset is None and registry is None and os.environ.get("FEEDBACK_REPO") and os.environ.get("HF_TOKEN"):
+        feedback_dataset = FeedbackDataset(os.environ["FEEDBACK_REPO"], os.environ["HF_TOKEN"])
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.registry = registry if registry is not None else ModelRegistry(repo=os.environ.get("MODEL_REPO"))
-        app.state.feedback = FeedbackStore(feedback_path or FEEDBACK_PATH)
+        app.state.feedback = FeedbackStore(feedback_path or FEEDBACK_PATH, feedback_dataset)
         app.state.registry.load_production()  # each loaded version is tested, which also warms it up
         stop = threading.Event()
 
@@ -227,8 +348,16 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
 
         if sync_interval > 0:
             threading.Thread(target=keep_up_to_date, daemon=True, name="model-sync").start()
+
+        def keep_feedback():
+            while not stop.wait(FEEDBACK_SYNC_SECONDS):
+                app.state.feedback.sync()
+
+        if feedback_dataset:
+            threading.Thread(target=keep_feedback, daemon=True, name="feedback-sync").start()
         yield
         stop.set()
+        app.state.feedback.sync()  # what arrived since the last upload
 
     app = FastAPI(title="StackOverflow tag suggester", version="1.1", lifespan=lifespan,
                   description="Suggests tags for a StackOverflow question from its title.")
@@ -238,6 +367,13 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
     @app.middleware("http")
     async def measure(request: Request, call_next):
         start, status = time.perf_counter(), 500
+        if request.method == "POST":
+            # behind Render's proxy, the address of the client is in X-Forwarded-For
+            forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            client = forwarded or (request.client.host if request.client else "?")
+            if not limiter.allow(client, time.monotonic()):
+                return JSONResponse({"detail": f"At most {limiter.limit} requests per minute"}, 429,
+                                    headers={"Retry-After": "60"})
         try:
             response = await call_next(request)
             status = response.status_code
@@ -263,8 +399,9 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
     def predict_title(title: str, model: str | None, version: str | None, threshold: float | None, k: int) -> dict:
         tag_model, version = get_model(model, version)
         threshold = tag_model.threshold if threshold is None else threshold
-        return {"title": title, "model": tag_model.name, "version": version, "threshold": threshold,
-                **tag_model.predict([title], k=k, threshold=threshold)[0]}
+        results = tag_model.predict([title], k=k, threshold=threshold)
+        monitor.record_scores(tag_model.name, version, results)
+        return {"title": title, "model": tag_model.name, "version": version, "threshold": threshold, **results[0]}
 
     def describe_model(name: str) -> dict:
         models = app.state.registry.describe()
@@ -277,7 +414,8 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
         """Is the service up, and which models does it serve?"""
         models = app.state.registry
         return {"status": "ok" if models.versions else "no_model", "default": models.default,
-                "models": models.describe(), "sync": models.status()}
+                "models": models.describe(), "sync": models.status(),
+                "commit": os.environ.get("RENDER_GIT_COMMIT")}  # which code is online
 
     # The unversioned routes are kept for existing clients, but hidden from the documentation.
     @app.post("/predict", response_model=SinglePrediction, include_in_schema=False)
@@ -307,6 +445,7 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
         titles = read_titles(file.filename, file.file.read())
         threshold = tag_model.threshold if threshold is None else threshold
         results = tag_model.predict(titles, k=k, threshold=threshold)
+        monitor.record_scores(tag_model.name, version, results)
         return {"model": tag_model.name, "version": version, "threshold": threshold, "count": len(titles),
                 "predictions": [{"title": t, **r} for t, r in zip(titles, results)]}
 
@@ -317,8 +456,10 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
                 "file_types": FILE_TYPES, "definitions": DEFINITIONS}
 
     @app.post("/v1/models/refresh", tags=["Modèles"])
-    def refresh_models():
+    def refresh_models(x_api_key: str = Header("", description="Needed if the service has an ADMIN_KEY")):
         """Look for new versions now: each one is tested, then served or rejected. No restart needed."""
+        if admin_key and not hmac.compare_digest(x_api_key.encode(), admin_key.encode()):
+            raise HTTPException(401, "X-API-Key is missing or wrong (new versions are also found every few minutes)")
         changes = app.state.registry.refresh()
         return {**changes, "sync": app.state.registry.status()}
 
@@ -369,8 +510,8 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
 
     @app.get("/v1/monitoring", tags=["Suivi"])
     def monitoring():
-        """Predictions served since the last start: volume, errors, response times, and memory of the service."""
-        return monitor.summary()
+        """Since the last start: volume, errors, response times, memory, and drift of the scores."""
+        return {**monitor.summary(), "drift": monitor.drift(app.state.registry.drift_reference)}
 
     @app.post("/v1/feedback", status_code=201, tags=["Suivi"])
     def feedback(entry: FeedbackIn):

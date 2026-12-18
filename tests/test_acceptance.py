@@ -44,10 +44,22 @@ def test_health(api):
     assert health["sync"]["rejected"] == {}
 
 
+@pytest.mark.skipif(not os.environ.get("EXPECTED_COMMIT"), reason="EXPECTED_COMMIT is not set")
+def test_the_expected_code_is_online(api):
+    assert api.get("/health").json()["commit"] == os.environ["EXPECTED_COMMIT"]
+
+
 def test_every_published_version_is_served(api):
     """The versions online are the ones on the Hugging Face Hub, whatever the image was built with."""
-    refresh = api.post("/v1/models/refresh")
-    assert refresh.status_code == 200 and refresh.json()["sync"]["error"] is None
+    refresh = api.post("/v1/models/refresh", headers={"X-API-Key": os.environ.get("ADMIN_KEY", "")})
+    if refresh.status_code == 401:  # protected: the API does it by itself, at the latest 5 minutes after its start
+        deadline = time.time() + 420
+        while not api.get("/health").json()["sync"]["last_refresh"] and time.time() < deadline:
+            time.sleep(10)
+    else:
+        assert refresh.status_code == 200
+    sync = api.get("/health").json()["sync"]
+    assert sync["last_refresh"] and sync["error"] is None
     files = httpx.get(f"https://huggingface.co/api/models/{MODEL_REPO}", timeout=60).json()["siblings"]
     published = {m[1] for f in files if (m := re.fullmatch(r"([\w-]+/v\d+)/meta\.json", f["rfilename"]))}
     models = api.get("/v1/models").json()["models"]

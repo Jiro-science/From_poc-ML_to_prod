@@ -165,8 +165,6 @@ Paramètres communs : `model` (par défaut le meilleur sur la validation), `vers
 `threshold` (**cut-off** entre 0 et 1, par défaut celui réglé sur la validation) et `k` (nombre de tags scorés, 3 par
 défaut). Le meilleur tag est toujours gardé. `/predict` et `/predict/batch` répondent encore (anciens clients).
 
-Sur l'offre gratuite de Render, le disque est effacé à chaque redémarrage : les avis n'y survivent que dans les logs.
-
 ```bash
 curl -X POST localhost:8000/v1/predict -H "Content-Type: application/json" \
      -d '{"title": "How to merge two dictionaries in Python?"}'
@@ -223,6 +221,23 @@ version du transformer se charge en ≈ 15 s la première fois (mémoire max ≈
 ≈ 3 min avec le transformer, ≈ 1 s avec TF-IDF. Les services gratuits s'endorment après 15 min sans visite.
 
 Pourquoi pas Hugging Face Spaces : les Spaces Docker demandent désormais un abonnement PRO.
+
+### Déploiement automatique
+
+Après un push sur `main`, une CI verte déploie l'API, attend que ce commit soit en ligne, déploie l'interface, puis lance
+la recette. Il faut une fois, dans GitHub (*Settings → Secrets and variables → Actions*), les deux *Deploy Hooks* de
+Render : `RENDER_DEPLOY_HOOK_API` et `RENDER_DEPLOY_HOOK_UI`. Sans eux, le déploiement reste manuel.
+
+### Exploitation
+
+| Sujet | Fonctionnement |
+|---|---|
+| Suivi | `GET /v1/monitoring` : volume, erreurs, temps de réponse, mémoire, dérive |
+| Dérive | scores des 500 derniers titres comparés à la validation (PSI, alerte à partir de 0,25, dès 100 titres) |
+| Avis | conservés dans un dataset Hugging Face privé (`FEEDBACK_REPO`, `HF_TOKEN`), car le disque de Render est effacé |
+| Protection | 300 requêtes POST par minute et par adresse (`RATE_LIMIT`) ; clé `ADMIN_KEY` pour `/v1/models/refresh` |
+
+Analyse des erreurs : [docs/error_analysis.md](docs/error_analysis.md), générée par `scripts/analyze_errors.py`.
 
 ## Tests
 

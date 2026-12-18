@@ -123,7 +123,7 @@ def send_feedback(result: dict, useful: bool) -> None:
 
 def refresh_models() -> None:
     try:
-        changes = call("POST", "/v1/models/refresh")
+        changes = call("POST", "/v1/models/refresh", headers={"X-API-Key": os.environ.get("ADMIN_KEY", "")})
     except RuntimeError as e:
         st.session_state["refresh_message"] = str(e)
         return
@@ -343,3 +343,10 @@ with about:
         c4.metric("Mémoire", f"{memory['used_mb']:.0f} Mo" if memory["used_mb"] is not None else "—",
                   help="" if memory["limit_mb"] is None else f"Limite : {memory['limit_mb']:.0f} Mo")
         st.caption(f"Depuis le dernier démarrage de l'API, il y a {follow['uptime_s'] // 60} min.")
+        states = {"ok": "✅ stable", "alert": "⚠️ dérive détectée", "not_enough_data": "pas encore assez de titres",
+                  "no_reference": "pas de référence"}
+        for drift in follow["drift"]:
+            psi = "" if drift["psi"] is None else f", PSI {drift['psi']:.2f}"
+            st.markdown(f"- {drift['model']} {drift['version']} : {states.get(drift['status'], drift['status'])} "
+                        f"({drift['titles']} titres{psi})")
+        st.caption(definitions["drift"])

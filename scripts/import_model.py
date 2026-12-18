@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from checks import smoke_test  # noqa: E402
 from models import MODELS_DIR, TfidfTagModel, find_file, load_model, next_version_dir  # noqa: E402
-from quality import align, write_cutoffs  # noqa: E402
+from quality import align, write_measures  # noqa: E402
 from tagging import evaluate, load_posts, split, tune_threshold  # noqa: E402
 
 PICKLES = {pattern.removeprefix("*") for pattern in TfidfTagModel.FILES}
@@ -92,7 +92,7 @@ def import_model(source: Path, name: str, models_dir: Path = MODELS_DIR, tags: l
         model.metrics = {"val_precision@1": round(float(val["precision@1"]), 4),
                          **{f"test_{k}": round(float(v), 4) for k, v in test.items()}}
         model._write_meta(out)
-        write_cutoffs(out, model, (X_val, Y_val), model.tags)
+        write_measures(out, model, (X_val, Y_val), model.tags)
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)  # the folder created above: no half-imported version
         if not any(out.parent.iterdir()):

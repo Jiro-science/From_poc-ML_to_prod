@@ -8,6 +8,13 @@ services:
     dockerfilePath: ./docker/api.Dockerfile
     dockerContext: .
     healthCheckPath: /health
+    envVars:
+      - key: ADMIN_KEY  # protects POST /v1/models/refresh
+        generateValue: true
+      - key: FEEDBACK_REPO  # private dataset where the feedback is kept
+        value: Jiro-science/stackoverflow-tagger-feedback
+      - key: HF_TOKEN  # write access to that dataset only; entered in the dashboard, without it nothing is sent
+        sync: false
 
   - type: web
     name: stackoverflow-tagger-ui
@@ -22,3 +29,8 @@ services:
           type: web
           name: stackoverflow-tagger-api
           envVarKey: RENDER_EXTERNAL_URL
+      - key: ADMIN_KEY  # for the "look for new versions" button
+        fromService:
+          type: web
+          name: stackoverflow-tagger-api
+          envVarKey: ADMIN_KEY

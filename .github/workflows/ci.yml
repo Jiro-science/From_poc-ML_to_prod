@@ -54,3 +54,40 @@ jobs:
         run: docker logs api; docker inspect api --format 'OOM killed={{.State.OOMKilled}}'
       - name: Interface image
         run: docker build -f docker/ui.Dockerfile -t stackoverflow-tagger-ui .
+
+  deploy:
+    name: Deploy on Render, then acceptance tests
+    needs: [tests, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: render
+    env:
+      API_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_API }}  # Render > service > Settings > Deploy Hook
+      UI_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_UI }}
+      API_URL: https://stackoverflow-tagger-api-5v5y.onrender.com
+      UI_URL: https://stackoverflow-tagger-ui.onrender.com
+      EXPECTED_COMMIT: ${{ github.sha }}
+    steps:
+      - name: Are the deploy hooks configured?
+        id: hooks
+        run: |
+          if [ -n "$API_HOOK" ] && [ -n "$UI_HOOK" ]; then echo "ready=true" >> "$GITHUB_OUTPUT"
+          else echo "::warning::RENDER_DEPLOY_HOOK_API / RENDER_DEPLOY_HOOK_UI are not set: deploy by hand"; fi
+      - uses: actions/checkout@v4
+        if: steps.hooks.outputs.ready
+      - uses: actions/setup-python@v5
+        if: steps.hooks.outputs.ready
+        with:
+          python-version: "3.12"
+      - name: Deploy the API, wait until this commit is online, then deploy the interface
+        if: steps.hooks.outputs.ready
+        timeout-minutes: 30
+        run: |
+          curl -fsS -o /dev/null -X POST "$API_HOOK&ref=$GITHUB_SHA"
+          until curl -fsS -m 60 "$API_URL/health" 2>/dev/null | grep -q "$GITHUB_SHA"; do sleep 15; done
+          curl -fsS -o /dev/null -X POST "$UI_HOOK&ref=$GITHUB_SHA"
+      - name: Acceptance tests
+        if: steps.hooks.outputs.ready
+        run: |
+          pip install -r requirements/api.txt -r requirements/ui.txt "pytest>=8"
+          pytest -q --tb=short -m acceptance
