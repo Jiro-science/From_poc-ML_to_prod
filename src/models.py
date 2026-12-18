@@ -97,6 +97,14 @@ def read_meta(directory: Path) -> dict:
     return json.loads((Path(directory) / "meta.json").read_text(encoding="utf-8"))
 
 
+def check_meta(meta: dict) -> None:
+    """What the registry needs to rank and describe a version. Raises if the file would break the other models."""
+    float(meta["threshold"]), list(meta["tags"])
+    for name, value in (meta.get("metrics") or {}).items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+            raise ValueError(f"metric {name} is not a number: {value!r}")
+
+
 def activate(values: np.ndarray, activation: str) -> np.ndarray:
     """Raw model outputs to scores in [0, 1]."""
     if activation == "sigmoid":
@@ -327,9 +335,9 @@ class ModelRegistry:
                     continue
                 try:
                     meta = read_meta(path)
-                    float(meta["threshold"]), list(meta["tags"])
+                    check_meta(meta)
                     found[path.name] = meta
-                except (ValueError, KeyError, TypeError) as e:
+                except (ValueError, KeyError, TypeError, AttributeError) as e:
                     self.rejected[key] = f"invalid meta.json: {e!r}"
             if found:
                 versions[model_dir.name] = dict(sorted(found.items(), key=lambda kv: version_number(kv[0])))
@@ -350,25 +358,29 @@ class ModelRegistry:
     def _selection_score(self, name: str, version: str) -> float:
         return (self.versions[name][version].get("metrics") or {}).get(SELECTION_METRIC, 0)
 
-    def _download_new(self) -> set[tuple[str, str]]:
-        """Download the versions of the Hub that are not on disk; return every version published there."""
+    def _download_new(self) -> tuple[set[tuple[str, str]], list[str]]:
+        """Download the versions of the Hub that are not on disk. Returns every version published there, and the
+        failed downloads: they do not hold back the other versions, and are tried again at the next refresh."""
         files = hub_files(self.repo)
         published = {(m[1], m[2]) for f in files
                      if (m := re.fullmatch(r"([A-Za-z0-9][\w-]*)/(v\d+)/meta\.json", f))}
-        staging = self.dir / ".staging"
+        staging, failed = self.dir / ".staging", []
         for name, version in sorted(published):
             target = self.dir / name / version
             if target.exists():
                 continue
             # downloaded aside, then moved: a half-downloaded version is never visible
             shutil.rmtree(staging, ignore_errors=True)
-            for file in files:
-                if re.fullmatch(rf"{name}/{version}/([\w-][\w.-]*/)*[\w-][\w.-]*", file):
-                    hub_download(self.repo, file, staging / file)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            (staging / name / version).rename(target)
+            try:
+                for file in files:
+                    if re.fullmatch(rf"{name}/{version}/([\w-][\w.-]*/)*[\w-][\w.-]*", file):
+                        hub_download(self.repo, file, staging / file)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                (staging / name / version).rename(target)
+            except OSError as e:  # network, disk
+                failed.append(f"{name}/{version} not downloaded ({type(e).__name__}: {e})")
         shutil.rmtree(staging, ignore_errors=True)
-        return published
+        return published, failed
 
     def refresh(self) -> dict:
         """Discover, test and publish new versions. Returns {"added", "removed", "rejected"} as "name/vN"."""
@@ -378,8 +390,8 @@ class ModelRegistry:
             allowed = None
             if self.repo:
                 try:
-                    allowed = self._download_new()
-                    self.sync_error = None
+                    allowed, failed = self._download_new()
+                    self.sync_error = "; ".join(failed)[:300] or None
                 except Exception as e:  # Hub unreachable: keep serving the versions we have
                     self.sync_error = f"{type(e).__name__}: {e}"[:300]
                     self.load_production()

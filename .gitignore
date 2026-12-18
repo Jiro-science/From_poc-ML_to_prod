@@ -226,5 +226,4 @@ __marimo__/
 models/
 # User feedback collected by the API
 feedback.jsonl
-demo_model.joblib
 *.log

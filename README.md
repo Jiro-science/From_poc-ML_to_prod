@@ -112,15 +112,14 @@ Limites en ligne (512 Mo de RAM) : 400 Mo de poids par modèle, et seules les li
 disponibles, y compris pour un `model.py`. La publication refuse un modèle qui ne les respecte pas. Un `.pkl` ou un
 `model.py` exécute du code dans l'API : ne publier que des modèles de confiance.
 
-**Démonstration en direct** (un troisième modèle, sans toucher au code de l'API ni du front) :
+**Modèles simples** (scikit-learn, quelques secondes sur CPU), en deux commandes et sans toucher à l'API ni au front :
 
 ```bash
-python scripts/train_demo_model.py                 # entraîne demo_model.joblib en quelques secondes
-python scripts/import_model.py demo_model.joblib --name naive-bayes --label "Naive Bayes" --summary "Modèle de démonstration."
+python scripts/add_simple_models.py                # Naive Bayes, SVM linéaire ; une ligne dans RECIPES par modèle de plus
 python scripts/upload_models.py Jiro-science/stackoverflow-tagger --api https://stackoverflow-tagger-api-5v5y.onrender.com
 ```
 
-Pour le retirer : supprimer `models/naive-bayes/`, puis relancer la dernière commande.
+Pour en retirer un : supprimer `models/<nom>/`, puis relancer la dernière commande.
 
 L'API n'embarque que trois fichiers (`api.py`, `models.py`, `checks.py`) et le front un seul (`ui.py`), qui n'affiche
 que des informations fournies par l'API.
@@ -270,10 +269,14 @@ et critère de succès du transformer en production (precision@1 ≥ 0,70).
 |---|---|---|---|
 | Baseline (fréquence) | 0.131 | 0.155 | 0.009 |
 | TF-IDF + LogReg (tfidf v1) | 0.651 | 0.575 | 0.517 |
+| Naive Bayes (naive-bayes v1) | 0.557 | 0.459 | 0.314 |
+| SVM linéaire (linear-svm v1) | 0.606 | 0.548 | 0.497 |
 | Transformer all-mpnet-base-v2 (PyTorch) | 0.711 | 0.616 | 0.553 |
 | **Transformer compressé (transformer v2, en production)** | **0.716** | **0.608** | **0.549** |
 
 Critère de succès (precision@1 ≥ 0,70) : atteint par le transformer, et par sa version compressée en production,
 mais de justesse. Une autre exécution de la même recette (le notebook, sur GPU T4) donne 0,683 : sur 578 titres,
 l'incertitude est d'environ ±0,04 à 95 %. Le transformer est donc au niveau du seuil plutôt que nettement au-dessus.
+Sur 5 seeds fixées à l'avance ([docs/seed_study.json](docs/seed_study.json), version PyTorch), la precision@1 de test est de
+**0,705 ± 0,005** (moyenne ± écart-type) et 4 runs sur 5 atteignent 0,70.
 La conclusion du notebook détaille cette analyse et la proposition POC → production.

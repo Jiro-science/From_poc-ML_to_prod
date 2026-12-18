@@ -132,6 +132,35 @@ def test_release_then_rollback_on_the_hub(hub, tmp_path):
     assert registry.refresh() == {"added": [], "removed": [], "rejected": []}
 
 
+def test_a_failed_download_does_not_hold_back_the_other_models(hub, tmp_path, monkeypatch):
+    for name in ("a-broken", "z-fine"):
+        make_tiny_model(0.5).save(hub / name / "v1")
+    download = models.hub_download
+
+    def flaky(repo, file, target):
+        if file == "a-broken/v1/model.joblib":
+            raise OSError("connection lost")
+        download(repo, file, target)
+
+    monkeypatch.setattr(models, "hub_download", flaky)
+    registry = ModelRegistry(tmp_path / "models", repo="user/repo")
+    assert registry.refresh()["added"] == ["tfidf/v1", "z-fine/v1"]
+    assert "a-broken/v1" in registry.status()["error"]
+    monkeypatch.setattr(models, "hub_download", download)
+    assert registry.refresh()["added"] == ["a-broken/v1"]  # tried again, and this time complete
+    assert registry.status()["error"] is None
+
+
+@pytest.mark.parametrize("metrics", [{"val_precision@1": "0.9"}, {"val_precision@1": None}, {"f1": float("nan")}, [1]])
+def test_malformed_metrics_do_not_break_the_other_models(live, metrics):
+    client, root = live
+    make_tiny_model(0.9).save(root / "other" / "v1")
+    path = root / "other" / "v1" / "meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "metrics": metrics}), encoding="utf-8")
+    assert client.post("/v1/models/refresh").json()["rejected"] == ["other/v1"]
+    assert list(client.get("/v1/models").json()["models"]) == ["tfidf"] and answering_version(client) == "v1"
+
+
 def test_hub_unreachable_keeps_the_current_versions(hub, tmp_path, monkeypatch):
     registry = ModelRegistry(tmp_path / "models", repo="user/repo")
     registry.refresh()

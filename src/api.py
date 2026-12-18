@@ -258,7 +258,12 @@ class Monitor:
                 return round(int(Path("/sys/fs/cgroup", name).read_text()) / 2**20, 1)
             except (OSError, ValueError):  # not in a Linux container, or no limit ("max")
                 return None
-        return {"used_mb": read_mb("memory.current"), "peak_mb": read_mb("memory.peak"),
+        try:  # used_mb also counts the file cache, which the system takes back when needed
+            stat = dict(line.split() for line in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines())
+            process_mb = round(int(stat["anon"]) / 2**20, 1)
+        except (OSError, KeyError, ValueError):
+            process_mb = None
+        return {"process_mb": process_mb, "used_mb": read_mb("memory.current"), "peak_mb": read_mb("memory.peak"),
                 "limit_mb": read_mb("memory.max")}
 
     def summary(self) -> dict:
