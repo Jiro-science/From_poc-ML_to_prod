@@ -10,6 +10,7 @@ for one request, without changing production.
 from __future__ import annotations
 
 import base64
+import copy
 import hmac
 import io
 import json
@@ -30,10 +31,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from checks import CheckFailed
-from models import SELECTION_METRIC, SUCCESS_CRITERION, ModelRegistry, TagModel, _now
+from models import SELECTION_METRIC, SUCCESS_CRITERION, ModelRegistry, TagModel, _now, version_number
 
 log = logging.getLogger("uvicorn.error")
 MAX_BATCH = 5000
+MAX_COMPARED = 4  # models per comparison: each one may have to be loaded
 FILE_TYPES = ["csv", "txt"]
 MIN_DRIFT_TITLES = 100  # below, the distribution of the scores means nothing
 DRIFT_ALERT = 0.25  # usual reading of the PSI: above 0.25, the distribution has clearly changed
@@ -79,8 +81,8 @@ class Candidate(BaseModel):
 
 
 class Comparison(Question):
-    candidates: list[Candidate] | None = Field(None, min_length=1, max_length=4, examples=[None],
-                                               description="Default: the production version of every model")
+    candidates: list[Candidate] | None = Field(None, min_length=1, max_length=MAX_COMPARED, examples=[None],
+                                               description=f"Default: the production version of the {MAX_COMPARED} best models")
 
 
 class ScoredTag(BaseModel):
@@ -316,6 +318,28 @@ def read_titles(filename: str, content: bytes) -> list[str]:
     return titles
 
 
+def document_models(schema: dict, models: dict) -> dict:
+    """Fill the OpenAPI schema with the models served: menus for `model` and `version`, examples that work."""
+    names = list(models)  # best first
+    versions = sorted({v for info in models.values() for v in info["versions"]}, key=version_number)
+    served = "\n".join(f"- `{name}` ({info['label']}): {', '.join(info['versions'])}, production {info['production']}"
+                       for name, info in models.items())
+    schema["info"]["description"] += f"\n\n**Models served right now**, best first:\n{served}"
+    for path in schema["paths"].values():
+        for operation in path.values():
+            for parameter in operation.get("parameters", []):
+                if parameter["name"] in ("model", "name"):
+                    parameter["schema"] = {"type": "string", "enum": names}
+                elif parameter["name"] == "version":
+                    parameter["schema"] = {"type": "string", "enum": versions}
+    best = {"model": names[0], "version": models[names[0]]["production"]}
+    bodies = schema["components"]["schemas"]
+    bodies["Comparison"]["example"] = {"title": EXAMPLES[0], "candidates": [
+        {"model": name, "version": models[name]["production"]} for name in names[:MAX_COMPARED]]}
+    bodies["FeedbackIn"]["example"] = {"title": EXAMPLES[0], **best, "useful": True}
+    return schema
+
+
 def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None = None,
                sync_interval: float | None = None, rate_limit: int | None = None,
                admin_key: str | None = None, feedback_dataset: FeedbackDataset | None = None) -> FastAPI:
@@ -332,7 +356,10 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
     async def lifespan(app: FastAPI):
         app.state.registry = registry if registry is not None else ModelRegistry(repo=os.environ.get("MODEL_REPO"))
         app.state.feedback = FeedbackStore(feedback_path or FEEDBACK_PATH, feedback_dataset)
-        app.state.registry.load_production()  # each loaded version is tested, which also warms it up
+        if sync_interval > 0:
+            app.state.registry.load_default()  # tested, which also warms it up; the others follow in the background
+        else:
+            app.state.registry.load_production()
         stop = threading.Event()
 
         def keep_up_to_date():
@@ -428,7 +455,7 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
     @app.post("/v1/predict/compare", response_model=ComparedPredictions, tags=["Prédiction"])
     def predict_compare(question: Comparison, k: int = KParam):
         """The same title given to several models or versions, each with its own cut-off."""
-        candidates = question.candidates or [Candidate(model=name) for name in app.state.registry.describe()]
+        candidates = question.candidates or [Candidate(model=name) for name in app.state.registry.ranking()[:MAX_COMPARED]]
         if not candidates:
             raise HTTPException(503, "No model available: run `python src/train.py` first")
         return {"title": question.title,
@@ -453,7 +480,7 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
     def list_models():
         """Every model and version available right now (the interface builds its menus from this)."""
         return {"default": app.state.registry.default, "models": app.state.registry.describe(),
-                "file_types": FILE_TYPES, "definitions": DEFINITIONS}
+                "file_types": FILE_TYPES, "max_compared": MAX_COMPARED, "definitions": DEFINITIONS}
 
     @app.post("/v1/models/refresh", tags=["Modèles"])
     def refresh_models(x_api_key: str = Header("", description="Needed if the service has an ADMIN_KEY")):
@@ -523,6 +550,15 @@ def create_app(registry: ModelRegistry | None = None, feedback_path: Path | None
         app.state.feedback.add({"at": _now(), **entry.model_dump()})
         return {"status": "recorded"}
 
+    static_openapi = app.openapi
+
+    def openapi() -> dict:
+        """The documentation (/docs) offers the models served right now: it is completed at each display."""
+        schema = copy.deepcopy(static_openapi())
+        registry = getattr(app.state, "registry", None)
+        return document_models(schema, registry.describe()) if registry and registry.versions else schema
+
+    app.openapi = openapi
     return app
 
 

@@ -382,6 +382,7 @@ class ModelRegistry:
                     self.sync_error = None
                 except Exception as e:  # Hub unreachable: keep serving the versions we have
                     self.sync_error = f"{type(e).__name__}: {e}"[:300]
+                    self.load_production()
                     self.last_refresh = _now()
                     return {"added": [], "removed": [], "rejected": []}
             versions = self._scan(allowed)
@@ -406,20 +407,34 @@ class ModelRegistry:
     # --- models in memory
 
     def load_production(self) -> None:
-        """Load every production version; if one fails its tests, the next best version takes its place."""
-        for name in list(self.production):
-            while name in self.production:
+        """Test the production versions not tested yet, the best model last; as many as fit stay in memory.
+        If one fails, the next best version takes its place. The others are loaded again when a request needs them."""
+        for name in reversed(self.ranking()):
+            while name in self.production and (name, self.production[name]) not in self._tested:
                 try:
                     self.get(name)
-                    break
                 except CheckFailed:
                     continue  # get() rejected it and chose another production version
+        self.load_default()
+
+    def load_default(self) -> None:
+        """Load the default model only: enough to start answering, however many models there are."""
+        while (name := self.default) is not None:
+            try:
+                self.get(name)
+                return
+            except CheckFailed:
+                continue
+
+    def ranking(self) -> list[str]:
+        """Model names, the best production version on the validation set first."""
+        with self._lock:
+            return sorted(self.production, key=lambda n: -self._selection_score(n, self.production[n]))
 
     @property
     def default(self) -> str | None:
-        """The model that answers when none is asked: the best production version on the validation set."""
-        with self._lock:
-            return max(self.production, key=lambda n: self._selection_score(n, self.production[n]), default=None)
+        """The model that answers when none is asked: the best one."""
+        return next(iter(self.ranking()), None)
 
     def resolve(self, name: str, version: str | None = None) -> str:
         """The version to use (production by default); KeyError if the model or the version does not exist."""
@@ -468,14 +483,14 @@ class ModelRegistry:
 
     def _make_room(self, key: tuple[str, str]) -> None:
         """Unload versions before loading `key`: older ones first, then (last resort) production versions, the same
-        model's first. They are loaded again at their next request."""
+        model's first and the default model last. They are loaded again at their next request."""
         is_extra = lambda k: self.production.get(k[0]) != k[1]
         extras = [k for k in self._loaded if is_extra(k)]
         while is_extra(key) and extras and len(extras) >= self.max_extra:
             del self._loaded[extras.pop(0)]
         if self.max_mb:
-            production = [k for k in self._loaded if not is_extra(k)]
-            victims = extras + sorted(production, key=lambda k: k[0] != key[0])
+            production, default = [k for k in self._loaded if not is_extra(k)], self.default
+            victims = extras + sorted(production, key=lambda k: (k[0] == default, k[0] != key[0]))
             while victims and sum(map(self._size_mb, self._loaded)) + self._size_mb(key) > self.max_mb:
                 del self._loaded[victims.pop(0)]
         gc.collect()
@@ -493,10 +508,11 @@ class ModelRegistry:
         return self._measure(name, version, "reference.json")
 
     def describe(self) -> dict:
-        """Every model: display name, production version, and all versions with metrics, cut-off and tests."""
+        """Every model, best first: display name, production version, and all versions with metrics, cut-off and tests."""
         with self._lock:
             result = {}
-            for name, found in self.versions.items():
+            for name in self.ranking():
+                found = self.versions[name]
                 label, summary = DISPLAY.get(name, (name, ""))
                 prod = found[self.production[name]]
                 result[name] = {

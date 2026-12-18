@@ -151,7 +151,7 @@ Documentation interactive : http://127.0.0.1:8000/docs
 |---|---|---|
 | `GET /health` | — | état du service, modèles servis, synchronisation, versions refusées |
 | `POST /v1/predict` | JSON `{"title": "..."}` | tags suggérés + `top_k` scores, modèle, version et seuil utilisés |
-| `POST /v1/predict/compare` | `title` + `candidates` facultatifs (modèle, version, seuil) | une prédiction par candidat |
+| `POST /v1/predict/compare` | `title` + `candidates` facultatifs (modèle, version, seuil) | une prédiction par candidat (4 au maximum ; par défaut les meilleurs modèles) |
 | `GET /v1/models`, `GET /v1/models/{name}` | — | modèles et versions disponibles ; fiche d'un modèle |
 | `POST /v1/models/refresh` | — | cherche, teste et ajoute les nouvelles versions |
 | `GET /v1/models/{name}/cutoffs` | — | précision et rappel pour chaque seuil (validation) |
@@ -237,6 +237,8 @@ Render : `RENDER_DEPLOY_HOOK_API` et `RENDER_DEPLOY_HOOK_UI`. Sans eux, le dépl
 | Avis | conservés dans un dataset Hugging Face privé (`FEEDBACK_REPO`, `HF_TOKEN`), car le disque de Render est effacé |
 | Protection | 300 requêtes POST par minute et par adresse (`RATE_LIMIT`) ; clé `ADMIN_KEY` pour `/v1/models/refresh` |
 
+Procédures pas à pas (plusieurs modèles, déploiement, secrets, mesures) : [docs/exploitation.md](docs/exploitation.md).
+
 Analyse des erreurs : [docs/error_analysis.md](docs/error_analysis.md), générée par `scripts/analyze_errors.py`.
 
 ## Tests
@@ -250,7 +252,7 @@ pytest -q
 | Modèles (précision) | `test_saved_models.py` : precision@1 recalculée et comparée à `meta.json`, critère ≥ 0,70 | CI, et avant publication |
 | Inférence | `checks.smoke_test` : forme et validité des scores | à chaque chargement par l'API, CI |
 | Fonctions (tests unitaires) | `test_unit.py` : seuil, métriques, split, lecture de fichiers, avis, téléchargement | CI |
-| API et interface | `test_api.py`, `test_dynamic_models.py`, `test_ui.py` | CI |
+| API et interface | `test_api.py`, `test_dynamic_models.py`, `test_many_models.py` (30 modèles), `test_ui.py` | CI |
 | Image Docker | recette sur l'image réelle, limitée à 512 Mo | CI |
 | Services en ligne | `test_acceptance.py` : `/health`, versions = celles du Hub, prédictions, seuil | chaque jour et à la demande |
 

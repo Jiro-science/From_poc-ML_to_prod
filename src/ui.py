@@ -17,6 +17,7 @@ import streamlit as st
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000").rstrip("/")
 # a large file can take minutes on the small CPU of a free hosting
 TIMEOUT = float(os.environ.get("API_TIMEOUT", "600"))
+MAX_CARDS = 6
 ACCENT = "#2563EB"
 
 CSS = f"""
@@ -154,8 +155,9 @@ with st.sidebar:
         st.error("L'API ne sert aucun modèle : lancez `python src/train.py`.")
         st.stop()
     st.markdown('<span class="status">API connectée</span>', unsafe_allow_html=True)
-    options = sorted(models, key=lambda m: m != catalog["default"])  # the API's default first
-    model = st.radio("Modèle", options, format_func=lambda m: models[m]["label"])
+    options = list(models)  # the API gives the best first, which is also its default
+    pick = st.radio if len(options) <= 5 else st.selectbox  # a long list becomes a searchable menu
+    model = pick("Modèle", options, format_func=lambda m: models[m]["label"])
 
     production = models[model]["production"]
     versions = list(models[model]["versions"])[::-1]  # newest first
@@ -201,6 +203,11 @@ with single:
     cols = st.columns([1.3, 1.3, 4])
     run = cols[0].button("Suggérer des tags", type="primary", width="stretch")
     compare = cols[1].toggle("Comparer les modèles", key="compare", disabled=len(models) < 2)
+    others = [m for m in options if m != model]
+    most = catalog["max_compared"] - 1
+    if compare and len(others) > most:
+        others = st.multiselect("Comparer avec", others, default=others[:most], max_selections=most,
+                                format_func=lambda m: models[m]["label"], key=f"others_{model}")
     st.markdown('<span class="muted">Exemples :</span>', unsafe_allow_html=True)
     example_cols = st.columns(len(examples))
     for col, example in zip(example_cols, examples):
@@ -216,7 +223,7 @@ with single:
         chosen = {"model": model, "version": version, "threshold": threshold}
         try:
             if compare:  # the other models: production version, own cut-off
-                candidates = [chosen] + [{"model": m} for m in options if m != model][:3]
+                candidates = [chosen] + [{"model": m} for m in others]
                 results = call("POST", "/v1/predict/compare", params={"k": k},
                                json={"title": title, "candidates": candidates})["predictions"]
             else:
@@ -245,7 +252,7 @@ with single:
 # --- A file of questions
 with batch:
     st.markdown(definitions["file"])
-    speeds = [f"{models[m]['label']} ≈ {ms:.0f} ms par titre" for m in options
+    speeds = [f"{models[m]['label']} ≈ {ms:.0f} ms par titre" for m in dict.fromkeys([model, *options[:3]])
               if (ms := models[m]["versions"][models[m]["production"]]["ms_per_title"]) is not None]
     if speeds:
         st.caption("Vitesse mesurée par l'API : " + " · ".join(speeds))
@@ -296,7 +303,7 @@ with about:
     p1s = {n: prod[n]["metrics"].get("test_precision@1") for n in options}
     best = max(p1s, key=lambda n: p1s[n] or 0)
     cards = []
-    for name in options:
+    for name in options[:MAX_CARDS]:
         p1, f1 = p1s[name], prod[name]["metrics"].get("test_micro_f1")
         badge = '<span class="badge">objectif atteint</span>' if p1 and p1 >= criterion else ""
         cards.append(
@@ -308,6 +315,8 @@ with about:
             + f'<div class="label">en production : {html.escape(models[name]["production"])}</div>'
             + "</div>")
     st.markdown('<div class="cards">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+    if len(options) > MAX_CARDS:
+        st.caption(f"Les {MAX_CARDS} meilleurs modèles sur {len(options)} ; tous sont dans le tableau.")
     st.caption(f"Objectif : tag n°1 correct pour ≥ {criterion:.0%} des questions de test · "
                f"{max(p['n_tags'] for p in prod.values())} tags.")
 

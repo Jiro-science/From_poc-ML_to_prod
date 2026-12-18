@@ -52,6 +52,31 @@ def test_a_new_model_needs_no_code_change(live):
     assert body["model"] == "fasttext"  # best on validation: it is now the default
 
 
+def test_the_documentation_follows_the_models(live):
+    """/docs: menus and examples list what is served now, and the examples work as they are."""
+    client, root = live
+
+    def menus():
+        schema = client.get("/openapi.json").json()
+        parameters = {p["name"]: p["schema"].get("enum") for p in schema["paths"]["/v1/predict"]["post"]["parameters"]}
+        return schema, parameters["model"], parameters["version"]
+
+    assert menus()[1:] == (["tfidf"], ["v1"])
+    make_tiny_model(0.9).save(root / "fasttext" / "v1")
+    make_tiny_model(0.5).save(root / "tfidf" / "v2")
+    client.post("/v1/models/refresh")
+    schema, names, versions = menus()
+    assert (names, versions) == (["fasttext", "tfidf"], ["v1", "v2"])
+    assert schema["paths"]["/v1/models/{name}"]["get"]["parameters"][0]["schema"]["enum"] == names
+    bodies = schema["components"]["schemas"]
+    compared = client.post("/v1/predict/compare", json=bodies["Comparison"]["example"]).json()["predictions"]
+    assert [r["model"] for r in compared] == names
+    assert client.post("/v1/feedback", json=bodies["FeedbackIn"]["example"]).status_code == 201
+    shutil.rmtree(root / "fasttext")
+    client.post("/v1/models/refresh")
+    assert menus()[1] == ["tfidf"]
+
+
 @pytest.mark.parametrize("breakage", ["weights", "tags", "meta"])
 def test_a_broken_version_is_rejected(live, breakage):
     client, root = live
